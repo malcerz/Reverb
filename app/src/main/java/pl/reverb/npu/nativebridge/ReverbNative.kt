@@ -12,17 +12,21 @@ object ReverbNative {
     private var initialized = false
 
     /**
-     * Initializes ADSP_LIBRARY_PATH for Qualcomm Hexagon NPU (including SM8635 V73)
-     * BEFORE loading ExecuTorch and QNN/Vulkan backend libraries.
+     * Initializes ADSP_LIBRARY_PATH, preloads libexecutorch.so with RTLD_GLOBAL
+     * BEFORE System.loadLibrary("executorch") so Android Bionic sets DF_1_GLOBAL,
+     * and bridges VulkanBackend & QnnBackend into ExecuTorch's global registry.
      */
     @Synchronized
     fun ensureInitialized(context: Context) {
         if (initialized) return
         exposeQnnHexagonSkels(context)
+        val libDir = context.applicationInfo.nativeLibraryDir.orEmpty()
         System.loadLibrary("fbjni")
+        System.loadLibrary("reverb_preloader")
+        nativePreloadGlobal(libDir)
         System.loadLibrary("executorch")
         System.loadLibrary("reverb_jni")
-        nativeInitBackends(context.applicationInfo.nativeLibraryDir.orEmpty())
+        nativeInitBackends(libDir)
         initialized = true
     }
 
@@ -44,6 +48,7 @@ object ReverbNative {
         }
     }
 
+    private external fun nativePreloadGlobal(nativeLibDir: String)
     private external fun nativeInitBackends(nativeLibDir: String)
     external fun nativeGetHardwareInfoJson(): String
     external fun nativeVerbalize(text: String, language: String): String

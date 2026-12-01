@@ -341,32 +341,61 @@ Java_pl_reverb_npu_nativebridge_ReverbNative_nativeInitBackends(
     std::string libDir(cDir ? cDir : "");
     if (cDir) env->ReleaseStringUTFChars(jNativeLibDir, cDir);
 
-    auto loadSo = [&](const std::string& soName, int flags, bool required) {
-        std::string fullPath = libDir.empty() ? soName : (libDir + "/" + soName);
-        dlerror();
-        void* handle = dlopen(fullPath.c_str(), flags);
-        if (!handle && !libDir.empty()) {
-            dlerror();
-            handle = dlopen(soName.c_str(), flags);
-        }
-        if (!handle) {
-            const char* err = dlerror();
-            std::string errMsg = err ? err : "unknown dlopen error";
-            if (required) {
-                LOGE("Required library %s failed to load: %s", soName.c_str(), errMsg.c_str());
-            } else {
-                LOGI("Optional backend %s skipped on this SoC: %s", soName.c_str(), errMsg.c_str());
-            }
-        } else {
-            LOGI("Loaded %s successfully", soName.c_str());
-        }
-    };
+    using GetBackendClassFn = executorch::runtime::BackendInterface* (*)(const char*);
 
-    // Promote libexecutorch.so to RTLD_GLOBAL first so backend static constructors
-    // resolve executorch::runtime::register_backend into libexecutorch.so's global registry!
-    loadSo("libexecutorch.so", RTLD_NOW | RTLD_GLOBAL, /*required=*/true);
-    loadSo("libvulkan_executorch_backend.so", RTLD_NOW, /*required=*/true);
-    loadSo("libqnn_executorch_backend.so", RTLD_NOW, /*required=*/false);
+    try {
+        auto loadAndBridgeBackend = [&](const std::string& soName, const char* backendName, bool required) {
+            std::string fullPath = libDir.empty() ? soName : (libDir + "/" + soName);
+            dlerror();
+            void* handle = dlopen(fullPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+            if (!handle && !libDir.empty()) {
+                dlerror();
+                handle = dlopen(soName.c_str(), RTLD_NOW | RTLD_GLOBAL);
+            }
+            if (!handle) {
+                const char* err = dlerror();
+                std::string errMsg = err ? err : "unknown dlopen error";
+                if (required) {
+                    throw std::runtime_error("Nie udało się załadować biblioteki " + soName + ": " + errMsg);
+                } else {
+                    LOGI("Optional backend %s skipped on this SoC: %s", soName.c_str(), errMsg.c_str());
+                    return;
+                }
+            }
+
+            // If Android Bionic isolated the backend's PLT into its local registry, bridge its singleton via dlsym!
+            if (executorch::runtime::get_backend_class(backendName) == nullptr) {
+                dlerror();
+                auto fn = reinterpret_cast<GetBackendClassFn>(
+                    dlsym(handle, "_ZN10executorch7runtime17get_backend_classEPKc")
+                );
+                if (fn != nullptr) {
+                    executorch::runtime::BackendInterface* cls = fn(backendName);
+                    if (cls != nullptr) {
+                        auto regErr = executorch::runtime::register_backend(
+                            executorch::runtime::Backend{backendName, cls}
+                        );
+                        LOGI("Bridged backend %s into libexecutorch.so via dlsym (err=%d)",
+                             backendName, static_cast<int>(regErr));
+                    }
+                }
+            }
+
+            if (required && executorch::runtime::get_backend_class(backendName) == nullptr) {
+                throw std::runtime_error(
+                    std::string("Backend ") + backendName + " nie zarejestrował się w ExecuTorch po załadowaniu " + soName
+                );
+            }
+            LOGI("Backend %s active in ExecuTorch runtime!", backendName);
+        };
+
+        loadAndBridgeBackend("libvulkan_executorch_backend.so", "VulkanBackend", /*required=*/true);
+        loadAndBridgeBackend("libqnn_executorch_backend.so", "QnnBackend", /*required=*/false);
+    } catch (const std::exception& e) {
+        LOGE("nativeInitBackends failed: %s", e.what());
+        jclass exCls = env->FindClass("java/lang/RuntimeException");
+        env->ThrowNew(exCls, e.what());
+    }
 }
 
 JNIEXPORT jstring JNICALL

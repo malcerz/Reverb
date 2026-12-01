@@ -14,18 +14,21 @@ set(VERBALIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(VERBALIS_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(${VERBALIS_DIR} ${CMAKE_BINARY_DIR}/verbalis)
 
+# Tiny preloader with ZERO dependency on libexecutorch.so so it can dlopen libexecutorch.so
+# for the very first time in the process with RTLD_GLOBAL (setting DF_1_GLOBAL in Android Bionic).
+add_library(reverb_preloader SHARED
+    reverb_preloader.cpp
+)
+target_link_libraries(reverb_preloader
+    dl
+    log
+)
+
 # Import prebuilt ExecuTorch runtime (includes HFTokenizer)
 add_library(executorch SHARED IMPORTED)
 set_target_properties(executorch PROPERTIES
     IMPORTED_LOCATION "${JNILIBS_DIR}/libexecutorch.so"
 )
-
-# NOTE:
-# - libvulkan_executorch_backend.so and libqnn_executorch_backend.so are packaged via jniLibs/arm64-v8a
-#   and loaded in nativeInitBackends() after promoting libexecutorch.so to RTLD_GLOBAL so their
-#   static constructors register directly into libexecutorch.so's backend registry (and MediaTek devices
-#   without Qualcomm DSP never fail to link).
-# - libxnnpack_executorch_backend.so (CPU) is intentionally NOT included at all.
 
 add_library(reverb_jni SHARED
     reverb_jni.cpp

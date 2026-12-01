@@ -14,8 +14,8 @@ android {
         // ExecuTorch Vulkan & QNN binaries require API 26+; API 28+ ensures Vulkan 1.1 & Hexagon CDSP support.
         minSdk = 28
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
 
         ndk {
             // Mobile NPUs (Qualcomm Hexagon HTP / MediaTek APU) & Vulkan int4 kernels are arm64-v8a only.
