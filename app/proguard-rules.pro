@@ -1,0 +1,2 @@
+-keep class pl.reverb.npu.nativebridge.** { *; }
+-keep class com.facebook.jni.** { *; }
