@@ -14,8 +14,8 @@ android {
         // ExecuTorch Vulkan & QNN binaries require API 26+; API 28+ ensures Vulkan 1.1 & Hexagon CDSP support.
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         ndk {
             // Mobile NPUs (Qualcomm Hexagon HTP / MediaTek APU) & Vulkan int4 kernels are arm64-v8a only.
@@ -117,6 +117,9 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.kotlinx.coroutines.android)
+
+    // ExecuTorch Java/Kotlin classes required by libexecutorch.so JNI_OnLoad
+    implementation(files("libs/executorch.jar"))
 
     // Required shared dependency of prebuilt libexecutorch.so
     implementation(libs.fbjni)

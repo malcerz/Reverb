@@ -22,6 +22,7 @@ object ReverbNative {
         System.loadLibrary("fbjni")
         System.loadLibrary("executorch")
         System.loadLibrary("reverb_jni")
+        nativeInitBackends(context.applicationInfo.nativeLibraryDir.orEmpty())
         initialized = true
     }
 
@@ -43,6 +44,7 @@ object ReverbNative {
         }
     }
 
+    private external fun nativeInitBackends(nativeLibDir: String)
     external fun nativeGetHardwareInfoJson(): String
     external fun nativeVerbalize(text: String, language: String): String
     external fun nativeLoadTokenizer(tokenizerPath: String)

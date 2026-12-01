@@ -1,2 +1,4 @@
 -keep class pl.reverb.npu.nativebridge.** { *; }
 -keep class com.facebook.jni.** { *; }
+-keep class com.facebook.soloader.** { *; }
+-keep class org.pytorch.executorch.** { *; }

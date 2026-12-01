@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <vulkan/vulkan.h>
 
@@ -329,6 +330,44 @@ NativeEngineState& getState() {
 } // namespace
 
 extern "C" {
+
+JNIEXPORT void JNICALL
+Java_pl_reverb_npu_nativebridge_ReverbNative_nativeInitBackends(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring jNativeLibDir
+) {
+    const char* cDir = env->GetStringUTFChars(jNativeLibDir, nullptr);
+    std::string libDir(cDir ? cDir : "");
+    if (cDir) env->ReleaseStringUTFChars(jNativeLibDir, cDir);
+
+    auto loadSo = [&](const std::string& soName, int flags, bool required) {
+        std::string fullPath = libDir.empty() ? soName : (libDir + "/" + soName);
+        dlerror();
+        void* handle = dlopen(fullPath.c_str(), flags);
+        if (!handle && !libDir.empty()) {
+            dlerror();
+            handle = dlopen(soName.c_str(), flags);
+        }
+        if (!handle) {
+            const char* err = dlerror();
+            std::string errMsg = err ? err : "unknown dlopen error";
+            if (required) {
+                LOGE("Required library %s failed to load: %s", soName.c_str(), errMsg.c_str());
+            } else {
+                LOGI("Optional backend %s skipped on this SoC: %s", soName.c_str(), errMsg.c_str());
+            }
+        } else {
+            LOGI("Loaded %s successfully", soName.c_str());
+        }
+    };
+
+    // Promote libexecutorch.so to RTLD_GLOBAL first so backend static constructors
+    // resolve executorch::runtime::register_backend into libexecutorch.so's global registry!
+    loadSo("libexecutorch.so", RTLD_NOW | RTLD_GLOBAL, /*required=*/true);
+    loadSo("libvulkan_executorch_backend.so", RTLD_NOW, /*required=*/true);
+    loadSo("libqnn_executorch_backend.so", RTLD_NOW, /*required=*/false);
+}
 
 JNIEXPORT jstring JNICALL
 Java_pl_reverb_npu_nativebridge_ReverbNative_nativeGetHardwareInfoJson(JNIEnv* env, jobject /*thiz*/) {

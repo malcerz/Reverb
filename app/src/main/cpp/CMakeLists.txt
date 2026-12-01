@@ -20,19 +20,12 @@ set_target_properties(executorch PROPERTIES
     IMPORTED_LOCATION "${JNILIBS_DIR}/libexecutorch.so"
 )
 
-# Import GPU Vulkan Compute backend (Snapdragon Adreno + MediaTek Mali/Immortalis)
-add_library(vulkan_executorch_backend SHARED IMPORTED)
-set_target_properties(vulkan_executorch_backend PROPERTIES
-    IMPORTED_LOCATION "${JNILIBS_DIR}/libvulkan_executorch_backend.so"
-)
-
-# Import Qualcomm QNN Hexagon NPU backend (HTP V69/V73/V75/V79/V81)
-add_library(qnn_executorch_backend SHARED IMPORTED)
-set_target_properties(qnn_executorch_backend PROPERTIES
-    IMPORTED_LOCATION "${JNILIBS_DIR}/libqnn_executorch_backend.so"
-)
-
-# NOTE: libxnnpack_executorch_backend.so (CPU) is intentionally NOT imported or linked.
+# NOTE:
+# - libvulkan_executorch_backend.so and libqnn_executorch_backend.so are packaged via jniLibs/arm64-v8a
+#   and loaded in nativeInitBackends() after promoting libexecutorch.so to RTLD_GLOBAL so their
+#   static constructors register directly into libexecutorch.so's backend registry (and MediaTek devices
+#   without Qualcomm DSP never fail to link).
+# - libxnnpack_executorch_backend.so (CPU) is intentionally NOT included at all.
 
 add_library(reverb_jni SHARED
     reverb_jni.cpp
@@ -46,14 +39,11 @@ target_include_directories(reverb_jni PRIVATE
 
 target_link_options(reverb_jni PRIVATE -fopenmp -static-openmp)
 
-# Link order matters: `executorch` MUST come before `vulkan_executorch_backend` and `qnn_executorch_backend`
-# so global backend registry symbols resolve into libexecutorch.so at load time.
 target_link_libraries(reverb_jni
     executorch
-    vulkan_executorch_backend
-    qnn_executorch_backend
     verbalis
     vulkan
+    dl
     log
     z
 )
