@@ -69,7 +69,7 @@ jobs:
 
       - name: Restore cached PyQnnManagerAdaptor built for QAIRT 2.47.0.260601
         id: qnn-adaptor-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/qnn_adaptor_cache
           key: pyqnn-adaptor-qairt-2.47.0.260601-py311-swm-0a0871900c-v2
@@ -151,6 +151,13 @@ jobs:
           done
           cp -f "/tmp/src/executorch/backends/qualcomm/qnn_preprocess.py" "${ET_QNN_DIR}/qnn_preprocess.py"
           rm -rf /tmp/src/executorch
+
+      - name: Save cached PyQnnManagerAdaptor
+        if: steps.qnn-adaptor-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/qnn_adaptor_cache
+          key: ${{ steps.qnn-adaptor-cache.outputs.cache-primary-key }}
 
       - name: Compile reverb_qnn_int4_sm8635.pte (Hexagon V73, 4 MB VTCM)
         run: |

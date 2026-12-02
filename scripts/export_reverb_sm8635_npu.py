@@ -251,6 +251,7 @@ class StaticReverbCore(torch.nn.Module):
         self.n = network
         cfg = network.llm.config
         self.num_layers = len(network.llm.layers)
+        self.hidden_size = cfg.hidden_size
         self.heads = cfg.num_attention_heads
         self.kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
@@ -282,9 +283,9 @@ class StaticReverbCore(torch.nn.Module):
         layer = self.n.llm.layers[idx]
         attn = layer.self_attn
         b, s, _ = x.shape
-        hidden_dim = self.heads * self.head_dim
+        q_dim = self.heads * self.head_dim
 
-        h = F.rms_norm(x, (hidden_dim,), layer.input_layernorm.weight, self.eps)
+        h = F.rms_norm(x, (self.hidden_size,), layer.input_layernorm.weight, self.eps)
         q = F.rms_norm(attn.q_proj(h).view(b, s, self.heads, self.head_dim), (self.head_dim,), attn.q_norm.weight, self.eps).transpose(1, 2)
         k = F.rms_norm(attn.k_proj(h).view(b, s, self.kv_heads, self.head_dim), (self.head_dim,), attn.k_norm.weight, self.eps).transpose(1, 2)
         v = attn.v_proj(h).view(b, s, self.kv_heads, self.head_dim).transpose(1, 2)
@@ -305,10 +306,10 @@ class StaticReverbCore(torch.nn.Module):
 
         scores = torch.matmul(q * self.scale, kk.transpose(-1, -2)) + attn_bias
         probs = torch.softmax(scores, dim=-1)
-        out = torch.matmul(probs, vv).transpose(1, 2).reshape(b, s, hidden_dim)
+        out = torch.matmul(probs, vv).transpose(1, 2).reshape(b, s, q_dim)
         x = x + attn.o_proj(out)
 
-        h2 = F.rms_norm(x, (hidden_dim,), layer.post_attention_layernorm.weight, self.eps)
+        h2 = F.rms_norm(x, (self.hidden_size,), layer.post_attention_layernorm.weight, self.eps)
         mlp = layer.mlp
         x = x + mlp.down_proj(F.silu(mlp.gate_proj(h2)) * mlp.up_proj(h2))
         return x, new_k, new_v
@@ -402,8 +403,7 @@ class QnnStepBucketModule(torch.nn.Module):
         for i in range(self.core.num_layers):
             x, _, _ = self.core.run_layer(i, x, cos, sin, (keys[i], vals[i]), bias)
 
-        hidden_dim = self.core.heads * self.core.head_dim
-        hidden = F.rms_norm(x, (hidden_dim,), self.core.n.llm.norm.weight, self.core.eps).squeeze(0)
+        hidden = F.rms_norm(x, (self.core.hidden_size,), self.core.n.llm.norm.weight, self.core.eps).squeeze(0)
         all_logits = self.core.n.audio_heads(hidden).view(self.target_frames, CODEBOOKS, CODES)[..., :REAL_CODES]
         log_probs = F.log_softmax(all_logits, dim=-1)
 
