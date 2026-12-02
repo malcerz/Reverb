@@ -77,7 +77,7 @@ jobs:
           git sparse-checkout set backends/qualcomm
           cd "$GITHUB_WORKSPACE"
 
-          ET_QNN_DIR=$(python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('executorch').origin).parent / 'backends' / 'qualcomm')" | tail -n 1)
+          ET_QNN_DIR=$(python -c "import sysconfig, pathlib; print(pathlib.Path(sysconfig.get_paths()['purelib']) / 'executorch' / 'backends' / 'qualcomm')")
           echo "Overlaying Software Mansion QNN Python fixes into: ${ET_QNN_DIR}"
           for sub in _passes builders partition quantizer; do
             cp -rf "/tmp/swm_et/backends/qualcomm/${sub}/"* "${ET_QNN_DIR}/${sub}/"
