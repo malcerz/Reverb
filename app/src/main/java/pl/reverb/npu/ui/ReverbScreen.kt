@@ -747,7 +747,7 @@ private fun HardwareAcceleratorCard(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Wykryto ${hw.socModel} (Snapdragon 8s Gen 3 / 7+ Gen 3): układ NPU to Hexagon V73 z okrojoną pamięcią 4 MB VTCM (zamiast 8 MB w 8 Gen 2). Domyślnie aktywny jest szybki Vulkan Compute na GPU (${hw.vulkanGpuName}). Aby użyć okrojonego NPU 4 MB VTCM, wybierz poniżej QNN i załaduj plik skompilowany skryptem export_reverb_sm8635_npu.py.",
+                            text = "Wykryto ${hw.socModel} (Snapdragon 8s Gen 3 / 7+ Gen 3): układ NPU to Hexagon V73 z pamięcią 4 MB VTCM. Masz do wyboru oba akceleratory (0% CPU): szybki Vulkan Compute na GPU (${hw.vulkanGpuName}) albo dedykowany profil Qualcomm QNN NPU (reverb_qnn_int4_sm8635.pte, 4 MB VTCM) pobierany automatycznie z GitHub Releases.",
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(10.dp)
                         )
@@ -841,7 +841,7 @@ private fun HardwareAcceleratorCard(
                     if (modelsReadyOnDisk) {
                         "Załaduj wybrany akcelerator do pamięci"
                     } else {
-                        "Pobierz modele z HuggingFace i zainicjalizuj"
+                        "Pobierz modele i zainicjalizuj akcelerator"
                     }
                 )
             }

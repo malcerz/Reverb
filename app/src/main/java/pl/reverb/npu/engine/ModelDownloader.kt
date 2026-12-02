@@ -37,6 +37,8 @@ class ModelDownloader(private val context: Context) {
             "https://huggingface.co/software-mansion/Reverb-TTS/resolve/main"
         private const val HF_CODEC_BASE =
             "https://huggingface.co/software-mansion/higgs-audio-v2-tokenizer-ExecuTorch/resolve/v1.0.0"
+        private const val GH_RELEASE_SM8635_QNN =
+            "https://github.com/malcerz/Reverb/releases/download/v1.0.3/reverb_qnn_int4_sm8635.pte"
 
         const val URL_BACKBONE_VULKAN =
             "$HF_REVERB_BASE/model/executorch/vulkan/int4/reverb_vulkan_int4.pte"
@@ -45,7 +47,10 @@ class ModelDownloader(private val context: Context) {
         const val URL_ENCODER_VULKAN =
             "$HF_CODEC_BASE/encoder/vulkan/int8/codec_encoder_vulkan_int8.pte"
 
-        fun urlBackboneQnn(htpArch: Int): String {
+        fun urlBackboneQnn(htpArch: Int, isCutDownVtcm: Boolean): String {
+            if (isCutDownVtcm) {
+                return GH_RELEASE_SM8635_QNN
+            }
             val arch = if (htpArch in listOf(69, 73, 75, 79, 81)) htpArch else 73
             return "$HF_REVERB_BASE/model/executorch/qnn/int4/reverb_qnn_int4_v$arch.pte"
         }
@@ -72,7 +77,10 @@ class ModelDownloader(private val context: Context) {
     }
 
     fun getVulkanBackboneFile(): File = File(modelsDir, "reverb_vulkan_int4.pte")
-    fun getQnnBackboneFile(htpArch: Int): File {
+    fun getQnnBackboneFile(htpArch: Int, isCutDownVtcm: Boolean): File {
+        if (isCutDownVtcm) {
+            return File(modelsDir, "reverb_qnn_int4_sm8635.pte")
+        }
         val arch = if (htpArch in listOf(69, 73, 75, 79, 81)) htpArch else 73
         return File(modelsDir, "reverb_qnn_int4_v$arch.pte")
     }
@@ -80,8 +88,22 @@ class ModelDownloader(private val context: Context) {
     fun getCodecDecoderFile(): File = File(modelsDir, "codec_decoder_vulkan_fp16.pte")
     fun getCodecEncoderFile(): File = File(modelsDir, "codec_encoder_vulkan_int8.pte")
 
-    fun areSynthesisModelsPresent(mode: AcceleratorMode, htpArch: Int, useCustomSm8635Pte: Boolean): Boolean {
-        val backbone = resolveBackboneFile(mode, htpArch, useCustomSm8635Pte)
+    fun cleanupObsoleteV73OnCutDownVtcm(isCutDownVtcm: Boolean) {
+        if (isCutDownVtcm) {
+            val old8MbFile = File(modelsDir, "reverb_qnn_int4_v73.pte")
+            if (old8MbFile.exists()) {
+                old8MbFile.delete()
+            }
+        }
+    }
+
+    fun areSynthesisModelsPresent(
+        mode: AcceleratorMode,
+        htpArch: Int,
+        isCutDownVtcm: Boolean,
+        useCustomSm8635Pte: Boolean
+    ): Boolean {
+        val backbone = resolveBackboneFile(mode, htpArch, isCutDownVtcm, useCustomSm8635Pte)
         return backbone.exists() && backbone.length() > 10_000_000L &&
             getCodecDecoderFile().exists() && getCodecDecoderFile().length() > 5_000_000L
     }
@@ -91,14 +113,19 @@ class ModelDownloader(private val context: Context) {
         return enc.exists() && enc.length() > 10_000_000L
     }
 
-    fun resolveBackboneFile(mode: AcceleratorMode, htpArch: Int, useCustomSm8635Pte: Boolean): File {
+    fun resolveBackboneFile(
+        mode: AcceleratorMode,
+        htpArch: Int,
+        isCutDownVtcm: Boolean,
+        useCustomSm8635Pte: Boolean
+    ): File {
         return when (mode) {
             AcceleratorMode.VULKAN_COMPUTE -> getVulkanBackboneFile()
             AcceleratorMode.QNN_HEXAGON_NPU -> {
                 if (useCustomSm8635Pte && getCustomSm8635BackboneFile().exists()) {
                     getCustomSm8635BackboneFile()
                 } else {
-                    getQnnBackboneFile(htpArch)
+                    getQnnBackboneFile(htpArch, isCutDownVtcm)
                 }
             }
         }
@@ -119,6 +146,7 @@ class ModelDownloader(private val context: Context) {
     suspend fun ensureModelsDownloaded(
         mode: AcceleratorMode,
         htpArch: Int,
+        isCutDownVtcm: Boolean,
         includeVoiceEncoder: Boolean,
         useCustomSm8635Pte: Boolean,
         onProgress: (label: String, downloadedBytes: Long, totalBytes: Long) -> Unit
@@ -126,11 +154,13 @@ class ModelDownloader(private val context: Context) {
         val tokenizer = getBundledTokenizerFile()
         val presetVoice = getBundledPolishVoiceFile()
 
-        val backboneFile = resolveBackboneFile(mode, htpArch, useCustomSm8635Pte)
+        cleanupObsoleteV73OnCutDownVtcm(isCutDownVtcm)
+
+        val backboneFile = resolveBackboneFile(mode, htpArch, isCutDownVtcm, useCustomSm8635Pte)
         if (!backboneFile.exists() || backboneFile.length() < 10_000_000L) {
             val url = when (mode) {
                 AcceleratorMode.VULKAN_COMPUTE -> URL_BACKBONE_VULKAN
-                AcceleratorMode.QNN_HEXAGON_NPU -> urlBackboneQnn(htpArch)
+                AcceleratorMode.QNN_HEXAGON_NPU -> urlBackboneQnn(htpArch, isCutDownVtcm)
             }
             downloadFileResumable(
                 url = url,

@@ -106,7 +106,12 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                         hardware = hw,
                         selectedMode = recMode,
                         hasCustomSm8635Pte = hasCustom,
-                        modelsReadyOnDisk = downloader.areSynthesisModelsPresent(recMode, hw.htpArch, false),
+                        modelsReadyOnDisk = downloader.areSynthesisModelsPresent(
+                            recMode,
+                            hw.htpArch,
+                            hw.isCutDownVtcm,
+                            false
+                        ),
                         encoderReadyOnDisk = downloader.isVoiceCloningEncoderPresent(),
                         voices = voices,
                         selectedVoiceId = voices.firstOrNull()?.id ?: "pl_male_standard"
@@ -126,7 +131,12 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 selectedMode = mode,
-                modelsReadyOnDisk = downloader.areSynthesisModelsPresent(mode, hw.htpArch, useCustom),
+                modelsReadyOnDisk = downloader.areSynthesisModelsPresent(
+                    mode,
+                    hw.htpArch,
+                    hw.isCutDownVtcm,
+                    useCustom
+                ),
                 errorMessage = null,
                 infoBanner = null
             )
@@ -139,7 +149,12 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 useCustomSm8635Pte = enabled,
-                modelsReadyOnDisk = downloader.areSynthesisModelsPresent(mode, hw.htpArch, enabled),
+                modelsReadyOnDisk = downloader.areSynthesisModelsPresent(
+                    mode,
+                    hw.htpArch,
+                    hw.isCutDownVtcm,
+                    enabled
+                ),
                 errorMessage = null
             )
         }
@@ -161,6 +176,7 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                         modelsReadyOnDisk = downloader.areSynthesisModelsPresent(
                             AcceleratorMode.QNN_HEXAGON_NPU,
                             hw?.htpArch ?: 73,
+                            hw?.isCutDownVtcm ?: false,
                             true
                         ),
                         infoBanner = "Zaimportowano własny plik NPU: ${file.name} (${file.length() / (1024 * 1024)} MB)"
@@ -193,6 +209,7 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 val paths = downloader.ensureModelsDownloaded(
                     mode = state.selectedMode,
                     htpArch = hw.htpArch,
+                    isCutDownVtcm = hw.isCutDownVtcm,
                     includeVoiceEncoder = includeEncoder,
                     useCustomSm8635Pte = state.useCustomSm8635Pte
                 ) { label, done, total ->
@@ -287,6 +304,7 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                     val paths = downloader.ensureModelsDownloaded(
                         mode = state.selectedMode,
                         htpArch = hw.htpArch,
+                        isCutDownVtcm = hw.isCutDownVtcm,
                         includeVoiceEncoder = false,
                         useCustomSm8635Pte = state.useCustomSm8635Pte
                     ) { label, done, total ->
@@ -472,6 +490,7 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 val paths = downloader.ensureModelsDownloaded(
                     mode = state.selectedMode,
                     htpArch = hw.htpArch,
+                    isCutDownVtcm = hw.isCutDownVtcm,
                     includeVoiceEncoder = true,
                     useCustomSm8635Pte = state.useCustomSm8635Pte
                 ) { label, done, total ->

@@ -7,3 +7,6 @@ app/.cxx/
 local.properties
 *.apk
 *.aab
+*.pte
+__pycache__/
+*.pyc

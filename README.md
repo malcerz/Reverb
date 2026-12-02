@@ -8,7 +8,7 @@ Aplikacja pozwala odtwarzać zdania w języku **polskim** oraz przeprowadzać lo
 
 ## Pobieranie gotowego pliku APK
 
-Gotowy, podpisany pakiet instalacyjny (`Reverb-v1.0.0.apk` / `app-release.apk`, `arm64-v8a`, Android 9.0+) jest dostępny w zakładce **[Releases](https://github.com/malcerz/Reverb/releases)**.
+Gotowy, podpisany pakiet instalacyjny (`Reverb-v1.0.3.apk`, `arm64-v8a`, Android 9.0+) oraz dedykowany profil NPU dla Snapdragona 8s Gen 3 (`reverb_qnn_int4_sm8635.pte`, 4 MB VTCM) są dostępne w zakładce **[Releases](https://github.com/malcerz/Reverb/releases)**.
 
 ---
 
@@ -32,13 +32,14 @@ Gotowy, podpisany pakiet instalacyjny (`Reverb-v1.0.0.apk` / `app-release.apk`, 
 | Tryb akceleracji | Jednostka obliczeniowa | Obsługiwane procesory | Modele `.pte` |
 | :--- | :--- | :--- | :--- |
 | **Vulkan Compute** *(domyślny na 8s Gen 3 i MediaTek)* | **GPU** (shadery obliczeniowe Vulkan 1.1+) | **Qualcomm Snapdragon** (Adreno, m.in. **Snapdragon 8s Gen 3 `SM8635` Adreno 735**) oraz **MediaTek Dimensity** (ARM Mali / Immortalis) | `reverb_vulkan_int4.pte` + `codec_decoder_vulkan_fp16.pte` + `codec_encoder_vulkan_int8.pte` |
-| **Qualcomm QNN (HTP)** | **NPU** (Hexagon Tensor Processor) + **GPU Vulkan** dla kodeka | **Snapdragon 8 Gen 1 (`SM8450` v69)**, **8+ Gen 1 (`SM8475` v69)**, **8 Gen 2 (`SM8550` v73)**, **8 Gen 3 (`SM8650` v75)**, **8 Elite (`SM8750` v79)**, **8 Elite Gen 5 (`SM8850` v81)** + wsparcie własnego pliku 4 MB VTCM dla **8s Gen 3 (`SM8635` v73)** | `reverb_qnn_int4_v69..v81.pte` + kodek Vulkan |
+| **Qualcomm QNN (HTP)** | **NPU** (Hexagon Tensor Processor) + **GPU Vulkan** dla kodeka | **Snapdragon 8s Gen 3 (`SM8635` v73, 4 MB VTCM)**, **7+ Gen 3 (`SM7675` v73, 4 MB VTCM)**, **8 Gen 1 (`SM8450` v69)**, **8+ Gen 1 (`SM8475` v69)**, **8 Gen 2 (`SM8550` v73)**, **8 Gen 3 (`SM8650` v75)**, **8 Elite (`SM8750` v79)**, **8 Elite Gen 5 (`SM8850` v81)** | `reverb_qnn_int4_sm8635.pte` (4 MB VTCM z GitHub Releases) / `reverb_qnn_int4_v69..v81.pte` (8 MB VTCM z Hugging Face) + kodek Vulkan |
 
 ### Uwaga techniczna: Snapdragon 8s Gen 3 (`SM8635`) i pamięć 4 MB VTCM
-Układ **Snapdragon 8s Gen 3 (`SM8635`)** posiada architekturę NPU **Hexagon HTP V73** (taką jak Snapdragon 8 Gen 2 `SM8550`, a nie V75 ze Snapdragona 8 Gen 3 `SM8650`), jednak z **okrojoną o połowę pamięcią podręczną scratchpad VTCM: 4 MB zamiast 8 MB** (`SocInfo(QcomChipset.SM8635, HtpInfo(HtpArch.V73, 4))`).
+Układ **Snapdragon 8s Gen 3 (`SM8635`)** posiada architekturę NPU **Hexagon HTP V73** (taką jak Snapdragon 8 Gen 2 `SM8550`, a nie V75 ze Snapdragona 8 Gen 3 `SM8650`), jednak z **okrojoną o połowę pamięcią podręczną scratchpad VTCM: 4 MB zamiast 8 MB**.
 
-- Standardowy plik `reverb_qnn_int4_v73.pte` z repozytorium Hugging Face jest skompilowany z budżetem 8 MB VTCM dla `SM8550`, dlatego na `SM8635` aplikacja domyślnie wybiera stabilny i szybki **Vulkan Compute (Adreno 735)**.
-- Jednocześnie w warstwie natywnej (`reverb_jni.cpp`, `ReverbNative.kt`, `AndroidManifest.xml`) odblokowaliśmy pełną obsługę `SM8635 -> Hexagon V73`, `libcdsprpc.so` oraz `ADSP_LIBRARY_PATH`. W katalogu [`scripts/export_reverb_sm8635_npu.py`](scripts/export_reverb_sm8635_npu.py) znajduje się skrypt kompilacji AOT z celem `QcomChipset.SM8635` (`vtcm_size_in_mb=4`), a wygenerowany plik `.pte` można wczytać bezpośrednio w interfejsie aplikacji.
+- Standardowy plik `reverb_qnn_int4_v73.pte` z repozytorium Hugging Face jest skompilowany z budżetem 8 MB VTCM dla `SM8550` i jest odrzucany przez sterownik `libQnnHtp.so` na `SM8635`.
+- W repozytorium skonfigurowany jest automatyczny workflow chmurowy [`.github/workflows/build-sm8635-npu.yml`](.github/workflows/build-sm8635-npu.yml) uruchamiający skrypt [`scripts/export_reverb_sm8635_npu.py`](scripts/export_reverb_sm8635_npu.py) na **Qualcomm QAIRT SDK `v2.47.0.260601`** z limitem `vtcm_size_in_mb = 4`, `use_mha2sha = True` oraz współdzieleniem wag INT4 (`reverb_qnn_int4_sm8635.pte`).
+- Począwszy od wersji **v1.0.3**, na telefonach z `SM8635` / `SM7675` po wybraniu trybu **Qualcomm QNN** aplikacja automatycznie pobiera plik `reverb_qnn_int4_sm8635.pte` z GitHub Releases (nadal pozostawiając też szybki tryb **Vulkan Compute** na Adreno 735 oraz możliwość ręcznego wczytania pliku `.pte`).
 
 ### Uwaga techniczna: MediaTek Dimensity
 Natywny kompilator AOT dla układów APU MediaTeka (**MediaTek NeuroPilot Express SDK**) nie jest publicznie dostępny poza NDA producenta i Software Mansion nie publikuje plików `.pte` dla NeuroPilot. Na procesorach **MediaTek Dimensity** aplikacja wykonuje 100% obliczeń sprzętowo na układzie graficznym **ARM Mali / Immortalis** poprzez **Vulkan Compute (`VulkanBackend` INT4/FP16)** bez użycia CPU.

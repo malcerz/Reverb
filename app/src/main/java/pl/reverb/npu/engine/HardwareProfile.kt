@@ -9,7 +9,7 @@ enum class AcceleratorMode(val titlePl: String, val subtitlePl: String) {
     ),
     QNN_HEXAGON_NPU(
         titlePl = "Qualcomm QNN (Hexagon NPU INT4 + Vulkan Codec)",
-        subtitlePl = "Natywne NPU Hexagon HTP (8 Gen 1/2/3/Elite: 8 MB VTCM; na 8s Gen 3 SM8635 wymaga profilu 4 MB VTCM)"
+        subtitlePl = "Natywne NPU Hexagon HTP (automatyczny profil 4 MB VTCM dla 8s Gen 3 SM8635 oraz 8 MB VTCM dla 8 Gen 1/2/3/Elite)"
     )
 }
 
