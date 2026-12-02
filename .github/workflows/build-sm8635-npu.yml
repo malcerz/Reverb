@@ -1,0 +1,125 @@
+name: Build SM8635 QNN NPU Model (4 MB VTCM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag wydania GitHub Releases, do którego dołączyć plik .pte"
+        required: false
+        default: "v1.0.3"
+      prefix_len:
+        description: "Statyczna długość prefixu P (1024 lub 512)"
+        required: false
+        default: "1024"
+      buckets:
+        description: "Buckety ramek T rozdzielone spacją"
+        required: false
+        default: "128 256 512"
+
+permissions:
+  contents: write
+
+jobs:
+  compile-sm8635-qnn:
+    name: AOT Compile reverb_qnn_int4_sm8635.pte (QAIRT 2.47.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space & add 12 GB swap for multi-graph QNN HTP compilation
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Download & extract Qualcomm QAIRT SDK v2.47.0.260601 (Linux x86_64 host libs)
+        id: qairt
+        run: |
+          QNN_VER="2.47.0.260601"
+          QNN_URL="https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QNN_VER}/v${QNN_VER}.zip"
+          mkdir -p /tmp/qairt_root
+          echo "Downloading QAIRT v${QNN_VER}..."
+          curl --fail --retry 4 --retry-delay 5 -L -o /tmp/qairt.zip "${QNN_URL}"
+          ls -lh /tmp/qairt.zip
+          # Wypakowujemy tylko biblioteki hosta x86_64-linux-clang i nagłówki (oszczędność czasu i miejsca)
+          unzip -q /tmp/qairt.zip "qairt/${QNN_VER}/lib/x86_64-linux-clang/*" "qairt/${QNN_VER}/include/*" -d /tmp/qairt_root
+          rm -f /tmp/qairt.zip
+          QNN_SDK_ROOT="/tmp/qairt_root/qairt/${QNN_VER}"
+          ls -la "${QNN_SDK_ROOT}/lib/x86_64-linux-clang/" | head -n 25
+          echo "QNN_SDK_ROOT=${QNN_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${QNN_SDK_ROOT}/lib/x86_64-linux-clang:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install ExecuTorch 1.4.1 + Software Mansion QNN fixes + Reverb-TTS
+        run: |
+          python -m pip install --upgrade pip
+          # Instalujemy dokładnie parę torch==2.13.0 (CPU) + torchao==0.18.0 + executorch==1.4.1 używaną przez v0.11.1-libs
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.13.0" "torchao==0.18.0" "executorch==1.4.1" \
+            "huggingface-hub>=1.0" "safetensors>=0.4" "transformers>=5.3,<6" py-cpuinfo tabulate
+          pip install --no-deps "reverb-tts==1.0.1"
+
+          # Nakładamy poprawki Pythona dla backendu Qualcomm z gałęzi software-mansion-labs/executorch@0a0871900c8f63a032981ac4748b9cdda84bfcb8
+          # (m.in. I64toI32 dla TopK int32, LPBQ per-node block_size, InsertCastForFpActQuantizedWeight)
+          git clone --depth 1 --branch "@ms/separate-backends-1.4.1" --filter=blob:none --sparse \
+            https://github.com/software-mansion-labs/executorch.git /tmp/swm_et
+          cd /tmp/swm_et
+          git sparse-checkout set backends/qualcomm
+          cd "$GITHUB_WORKSPACE"
+
+          ET_QNN_DIR=$(python -c "import executorch.backends.qualcomm as q, pathlib; print(pathlib.Path(q.__file__).parent)")
+          echo "Overlaying Software Mansion QNN Python fixes into: ${ET_QNN_DIR}"
+          for sub in _passes builders partition quantizer; do
+            cp -rf "/tmp/swm_et/backends/qualcomm/${sub}/"* "${ET_QNN_DIR}/${sub}/"
+          done
+          cp -f "/tmp/swm_et/backends/qualcomm/qnn_preprocess.py" "${ET_QNN_DIR}/qnn_preprocess.py"
+          rm -rf /tmp/swm_et
+
+          # Biblioteki C++ wymagane przez libQnnHtp.so z QAIRT na Ubuntu 24.04
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libc++1 libc++abi1
+
+      - name: Compile reverb_qnn_int4_sm8635.pte (Hexagon V73, 4 MB VTCM)
+        run: |
+          PREFIX_LEN="${{ inputs.prefix_len || '1024' }}"
+          BUCKETS="${{ inputs.buckets || '128 256 512' }}"
+          python scripts/export_reverb_sm8635_npu.py \
+            --prefix-len ${PREFIX_LEN} \
+            --buckets ${BUCKETS} \
+            --output reverb_qnn_int4_sm8635.pte
+          ls -lh reverb_qnn_int4_sm8635.pte
+          sha256sum reverb_qnn_int4_sm8635.pte
+
+      - name: Upload artifact to GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: reverb_qnn_int4_sm8635
+          path: reverb_qnn_int4_sm8635.pte
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish reverb_qnn_int4_sm8635.pte to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag || 'v1.0.3' }}"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "Reverb-TTS Android ${TAG} (Vulkan GPU + Snapdragon 8s Gen 3 SM8635 4 MB VTCM QNN NPU)" \
+              --notes "Automatycznie wygenerowany w GitHub Actions profil NPU **Qualcomm Hexagon V73 (4 MB VTCM)** dla **Snapdragon 8s Gen 3 (`SM8635`)** oraz **Snapdragon 7+ Gen 3 (`SM7675`)**, skompilowany przy użyciu QAIRT SDK `v2.47.0.260601`."
+          fi
+          gh release upload "${TAG}" reverb_qnn_int4_sm8635.pte --clobber
+          echo "Uploaded reverb_qnn_int4_sm8635.pte to release ${TAG}!"
