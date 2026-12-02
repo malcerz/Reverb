@@ -12,16 +12,6 @@ Motorola Edge 50 Ultra / Snapdragon 8s Gen 3 (SM8635)?
   posiada na krzemie tylko 4 MB pamięci podręcznej VTCM SRAM (połowę z 8 MB w SM8550).
 - Sterownik `libQnnHtp.so` przy `QnnContext_createFromBinary` odrzuca kontekst 8 MB VTCM
   błędem `Violated VTCM constraint / VTCM size 8 not supported`.
-
-Ten skrypt:
-1. Pobiera skwantyzowany checkpoint QAT INT4 (`model/safetensors/int4`) z `software-mansion/Reverb-TTS`.
-2. Ustawia w profilu HTP V73 twardy limit `vtcm_size_in_mb = 4` (oraz `use_mha2sha = True`,
-   `use_fp16 = True`, `use_weight_sharing = True`), aby kafelki uwagi i MLP mieściły się w 4 MB VTCM.
-3. Automatycznie sonduje kompilator `libQnnHtp.so` v2.47.0 dla 4-bitowej kwantyzacji wag
-   (blokowej `group_size=32` LPBQ lub kanałowej 4-bit `BW_AXIS_SCALE_OFFSET`) przy aktywacjach FP16.
-4. Eksportuje metody `prefill`, `step_t128`, `step_t256` (+ `step`) z pełnym współdzieleniem wag INT4
-   i weryfikuje w wygenerowanym pliku `.pte` brak operatorów CPU (`operators == 0`, `delegates == 1`),
-   obecność sygnatury QAIRT `v2.47.0` oraz `vtcm_size_in_mb == 4`.
 """
 
 import argparse
@@ -29,22 +19,82 @@ import gc
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors.torch import load_file
+from transformers import Qwen3Config, Qwen3Model
 
 
 CODEBOOKS = 8
 LATE_CODEBOOKS = 4
 CODES = 1025
 REAL_CODES = 1024
+QUANTIZED_PREFIX = "llm.layers."
+SCALE_SUFFIX = "_scale"
 POLISH_BIAS = 1.0
 POLISH_GUIDANCE = 0.5
+
+
+class FactorizedEmbedding(torch.nn.Module):
+    def __init__(self, vocab: int, hidden: int, rank: int) -> None:
+        super().__init__()
+        self.table = torch.nn.Embedding(vocab, rank)
+        self.project = torch.nn.Linear(rank, hidden, bias=False)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.project(self.table(ids))
+
+
+def dequantize_checkpoint(weights: Dict[str, torch.Tensor], quantization: Dict) -> Dict[str, torch.Tensor]:
+    bits, group = quantization["bits"], quantization.get("group_size")
+    for key in [k for k in weights if k.endswith(SCALE_SUFFIX)]:
+        name, scale = key[: -len(SCALE_SUFFIX)], weights.pop(key).float()
+        codes = weights[name]
+        projection = name.startswith(QUANTIZED_PREFIX)
+        if projection and bits == 4:
+            codes = torch.stack([codes & 0xF, codes >> 4], dim=-1).flatten(-2).to(torch.int16) - 8
+        codes = codes.float()
+        if projection and group:
+            weights[name] = (codes.unflatten(-1, (-1, group)) * scale[..., None]).flatten(-2)
+        else:
+            weights[name] = codes * scale
+    return weights
+
+
+class ReverbNetwork(torch.nn.Module):
+    """Samodzielny loader wag Reverb-TTS (bez zależności od torchaudio / verbalis w czasie eksportu AOT)."""
+
+    def __init__(self, llm_config: Dict, rank: Optional[int] = None) -> None:
+        super().__init__()
+        self.llm = Qwen3Model(Qwen3Config.from_dict({**llm_config, "attn_implementation": "sdpa"}))
+        hidden = self.llm.config.hidden_size
+        if rank is not None:
+            self.llm.embed_tokens = FactorizedEmbedding(self.llm.config.vocab_size, hidden, rank)
+        self.audio_embeddings = torch.nn.Embedding(CODEBOOKS * CODES, hidden)
+        self.audio_heads = torch.nn.Linear(hidden, CODEBOOKS * CODES, bias=False)
+
+    @classmethod
+    def load(cls, folder: Path) -> "ReverbNetwork":
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        weights = load_file(folder / "model.safetensors")
+        quantization = config.get("quantization")
+        if quantization:
+            weights = dequantize_checkpoint(weights, quantization)
+        weights = {k: v.float() if v.is_floating_point() else v for k, v in weights.items()}
+        weights.pop("codebook_layer_offsets", None)
+
+        table = weights.get("llm.embed_tokens.table.weight")
+        network = cls(config["llm_config"], None if table is None else table.size(1))
+        heads = weights["audio_heads.weight"].view(CODEBOOKS, CODES, -1)
+        weights["audio_heads.weight"] = (heads - heads.mean(1, keepdim=True)).flatten(0, 1)
+        network.load_state_dict(weights)
+        return network.eval()
 
 
 class BlockInt4Linear(torch.nn.Module):
@@ -136,7 +186,6 @@ def unpack_int4_safetensors_layer(
     raw_tensors: Dict[str, torch.Tensor],
     weight_key: str,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Rozpakowuje kody uint8 (low nibble first, code + 8) oraz skale grup z model.safetensors."""
     packed = raw_tensors[weight_key]
     scales = raw_tensors[f"{weight_key}_scale"].float()
     codes_i8 = (torch.stack([packed & 0xF, packed >> 4], dim=-1).flatten(-2).to(torch.int16) - 8).to(torch.int8)
@@ -149,7 +198,6 @@ def apply_weight_quantization(
     group_size: int,
     mode: str,
 ) -> None:
-    """Podmienia projekcje liniowe w 24 warstwach Qwen3 (oraz audio_heads) na wybrany wariant wag INT4/INT8."""
     proj_names = [
         ("self_attn", "q_proj"),
         ("self_attn", "k_proj"),
@@ -178,7 +226,6 @@ def apply_weight_quantization(
                 continue
             setattr(parent, proj_name, new_mod)
 
-    # Kwantyzacja dużej głowicy wyjściowej audio_heads [8200, 1024] zmniejsza rozmiar o ~16 MB
     if mode in ("block_int4_m8", "block_int4_m7"):
         w_head = network.audio_heads.weight.data.float()
         out_f, in_f = w_head.shape
@@ -199,8 +246,6 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class StaticReverbCore(torch.nn.Module):
-    """Statyczna wersja transformera Qwen3 z Reverb-TTS przyjazna dla kompilatora QNN HTP (MHA->SHA + RmsNorm)."""
-
     def __init__(self, network: torch.nn.Module) -> None:
         super().__init__()
         self.n = network
@@ -270,12 +315,6 @@ class StaticReverbCore(torch.nn.Module):
 
 
 class QnnPrefillModule(torch.nn.Module):
-    """
-    Schemat zgodny z reverb_jni.cpp (isQnnBucketed -> prefill):
-      Wejścia: text [P] int32, reference [8, P] int32, prefix_lengths [2] int32
-      Wyjścia: 48 tensorów KV-cache float16 [6, P, 128]
-    """
-
     def __init__(self, core: StaticReverbCore, prefix_len: int) -> None:
         super().__init__()
         self.core = core
@@ -292,11 +331,11 @@ class QnnPrefillModule(torch.nn.Module):
         text_len = prefix_lengths[0:1]
         ref_len = prefix_lengths[1:2]
 
-        text_emb = self.core.n.llm.embed_tokens(text.long())  # [P, H]
-        ref_emb = self.core.n.audio_embeddings((reference + self.core.cb_offsets).long()).sum(0)  # [P, H]
+        text_emb = self.core.n.llm.embed_tokens(text.long())
+        ref_emb = self.core.n.audio_embeddings((reference + self.core.cb_offsets).long()).sum(0)
 
         is_ref_half = (self.slots >= self.half_len).unsqueeze(-1)
-        x = torch.where(is_ref_half, ref_emb, text_emb).unsqueeze(0)  # [1, P, H]
+        x = torch.where(is_ref_half, ref_emb, text_emb).unsqueeze(0)
 
         valid_text = self.slots < text_len
         valid_ref = (self.slots >= self.half_len) & (self.slots < (self.half_len + ref_len))
@@ -321,21 +360,6 @@ class QnnPrefillModule(torch.nn.Module):
 
 
 class QnnStepBucketModule(torch.nn.Module):
-    """
-    Schemat zgodny z reverb_jni.cpp (isQnnBucketed -> step*):
-      Wejścia (51 tensorów):
-        tokens: int32 [8, T]
-        cache:  list[48 x float16 [6, P, 128]]
-        lengths: int32 [4]
-        prior:  float16 [T, 4, 1024]
-      Wyjścia (5 tensorów):
-        confidence: float32 [2, T]
-        prediction: int32 [2, T]
-        held:       float32 [2, T]
-        fine:       int32 [6, T]
-        logits:     float16 [T, 4, 1024]
-    """
-
     def __init__(self, core: StaticReverbCore, prefix_len: int, target_frames: int) -> None:
         super().__init__()
         self.core = core
@@ -379,11 +403,11 @@ class QnnStepBucketModule(torch.nn.Module):
             x, _, _ = self.core.run_layer(i, x, cos, sin, (keys[i], vals[i]), bias)
 
         hidden_dim = self.core.heads * self.core.head_dim
-        hidden = F.rms_norm(x, (hidden_dim,), self.core.n.llm.norm.weight, self.core.eps).squeeze(0)  # [T, H]
+        hidden = F.rms_norm(x, (hidden_dim,), self.core.n.llm.norm.weight, self.core.eps).squeeze(0)
         all_logits = self.core.n.audio_heads(hidden).view(self.target_frames, CODEBOOKS, CODES)[..., :REAL_CODES]
-        log_probs = F.log_softmax(all_logits, dim=-1)  # [T, 8, 1024]
+        log_probs = F.log_softmax(all_logits, dim=-1)
 
-        lp01 = log_probs[:, :2, :].transpose(0, 1)  # [2, T, 1024]
+        lp01 = log_probs[:, :2, :].transpose(0, 1)
         top_vals, top_idx = torch.topk(lp01, k=1, dim=-1)
         confidence = top_vals.squeeze(-1).to(torch.float32)
         prediction = top_idx.squeeze(-1).to(torch.int32)
@@ -391,21 +415,51 @@ class QnnStepBucketModule(torch.nn.Module):
         safe_held_idx = tokens[:2, :].clamp(0, REAL_CODES - 1).long().unsqueeze(-1)
         held = torch.gather(lp01, -1, safe_held_idx).squeeze(-1).to(torch.float32)
 
-        lp23 = log_probs[:, 2:4, :]  # [T, 2, 1024]
-        lp47 = log_probs[:, 4:8, :]  # [T, 4, 1024]
+        lp23 = log_probs[:, 2:4, :]
+        lp47 = log_probs[:, 4:8, :]
         guided47 = lp47 + POLISH_GUIDANCE * (lp47 - prior.to(torch.float32))
 
-        fine23 = torch.topk(lp23, k=1, dim=-1)[1].squeeze(-1).to(torch.int32).transpose(0, 1)  # [2, T]
-        fine47 = torch.topk(guided47, k=1, dim=-1)[1].squeeze(-1).to(torch.int32).transpose(0, 1)  # [4, T]
-        fine = torch.cat([fine23, fine47], dim=0)  # [6, T]
+        fine23 = torch.topk(lp23, k=1, dim=-1)[1].squeeze(-1).to(torch.int32).transpose(0, 1)
+        fine47 = torch.topk(guided47, k=1, dim=-1)[1].squeeze(-1).to(torch.int32).transpose(0, 1)
+        fine = torch.cat([fine23, fine47], dim=0)
 
         return confidence, prediction, held, fine, lp47.to(torch.float16)
 
 
-def probe_best_quant_mode(compiler_specs) -> str:
-    """Sonduje w <1 s na małej warstwie 64x64, który format 4-bit wag kompiluje się bez fallbacku CPU w QNN HTP."""
-    from executorch.backends.qualcomm.utils.utils import to_edge_transform_and_lower_to_qnn
+def check_ctx_bin_vtcm_4mb(pte_bytes: bytes) -> bool:
+    """Sprawdza bezpośrednio w binarnym kontekście QNN (obok sygnatury v2.47.), czy vtcmSize == 4 MB i arch == 73 (V73)."""
+    pos = pte_bytes.find(b"v2.47.")
+    if pos < 0:
+        return False
+    window = pte_bytes[pos : pos + 256]
+    # W QNN Context Binary FlatBuffer: [vtcmSize: u32=4][numCores: u32=1][arch: u32=73 (0x49)]
+    has_4mb = b"\x04\x00\x00\x00\x01\x00\x00\x00\x49\x00\x00\x00" in window
+    has_8mb = b"\x08\x00\x00\x00\x01\x00\x00\x00\x49\x00\x00\x00" in window
+    print(f"[VTCM Binary Check] 4MB_V73_sig={has_4mb}, 8MB_V73_sig={has_8mb}", flush=True)
+    return has_4mb and not has_8mb
+
+
+def select_soc_and_quant_mode(backend_options):
+    """Wybiera docelowy enum SoC (SM8635 lub SM8550 z 4 MB VTCM) oraz najlepszą kwantyzację INT4 na żywym QNN HTP."""
+    from executorch.backends.qualcomm.serialization.qc_schema import (
+        HtpArch,
+        HtpInfo,
+        QcomChipset,
+        SocInfo,
+        _soc_info_table,
+    )
+    from executorch.backends.qualcomm.utils.utils import (
+        generate_qnn_executorch_compiler_spec,
+        to_edge_transform_and_lower_to_qnn,
+    )
     from executorch.exir._serialize._program import deserialize_pte_binary
+
+    soc_candidates = []
+    if hasattr(QcomChipset, "SM8635"):
+        _soc_info_table[QcomChipset.SM8635] = SocInfo(QcomChipset.SM8635, HtpInfo(HtpArch.V73, 4))
+        soc_candidates.append(("SM8635", QcomChipset.SM8635))
+    _soc_info_table[QcomChipset.SM8550] = SocInfo(QcomChipset.SM8550, HtpInfo(HtpArch.V73, 4))
+    soc_candidates.append(("SM8550_4MB", QcomChipset.SM8550))
 
     class TinyProbe(torch.nn.Module):
         def __init__(self, lin: torch.nn.Module) -> None:
@@ -419,7 +473,31 @@ def probe_best_quant_mode(compiler_specs) -> str:
     scales_blk = (w_fp32.view(64, 2, 32).abs().amax(dim=-1).clamp(min=1e-5) / 7.0).to(torch.float32)
     sample = (torch.randn(1, 16, 64, dtype=torch.float32),)
 
-    candidates = [
+    chosen_specs = None
+    for soc_label, soc_enum in soc_candidates:
+        specs = generate_qnn_executorch_compiler_spec(
+            soc_model=soc_enum,
+            backend_options=backend_options,
+            online_prepare=False,
+            shared_buffer=False,
+            use_mha2sha=True,
+        )
+        try:
+            probe_mod = TinyProbe(ChannelInt8Linear(w_fp32)).eval()
+            mgr = to_edge_transform_and_lower_to_qnn(probe_mod, sample, specs)
+            pte_b = mgr.to_executorch().buffer
+            is_4mb = check_ctx_bin_vtcm_4mb(pte_b)
+            print(f"[SoC Probe] {soc_label} (id={int(soc_enum)}): skompilowano pomyślnie, strict_4mb_ctx={is_4mb}", flush=True)
+            chosen_specs = specs
+            if is_4mb:
+                break
+        except Exception as exc:
+            print(f"[SoC Probe] {soc_label} odrzucony: {exc}", flush=True)
+
+    if chosen_specs is None:
+        raise RuntimeError("Nie udało się zainicjalizować QNN HTP dla żadnego kandydata SoC V73 (4 MB VTCM)!")
+
+    quant_candidates = [
         (
             "block_int4_m8",
             BlockInt4Linear(
@@ -444,33 +522,33 @@ def probe_best_quant_mode(compiler_specs) -> str:
         ("channel_int8", ChannelInt8Linear(w_fp32)),
     ]
 
-    for mode_name, lin_mod in candidates:
+    for mode_name, lin_mod in quant_candidates:
         try:
             mod = TinyProbe(lin_mod).eval()
-            mgr = to_edge_transform_and_lower_to_qnn(mod, sample, compiler_specs)
+            mgr = to_edge_transform_and_lower_to_qnn(mod, sample, chosen_specs)
             pte_bytes = mgr.to_executorch().buffer
             prog = deserialize_pte_binary(pte_bytes).program
             plan = prog.execution_plan[0]
             n_del = len(plan.delegates)
             n_ops = len(plan.operators)
-            print(f"[Probe] {mode_name}: delegates={n_del}, cpu_operators={n_ops}, pte={len(pte_bytes)} B", flush=True)
+            print(f"[Quant Probe] {mode_name}: delegates={n_del}, cpu_operators={n_ops}, pte={len(pte_bytes)} B", flush=True)
             if n_del == 1 and n_ops == 0:
-                print(f"[Probe] Wybrano natywny tryb kwantyzacji QNN HTP: {mode_name}", flush=True)
-                return mode_name
+                print(f"[Quant Probe] Wybrano natywny tryb kwantyzacji QNN HTP: {mode_name}", flush=True)
+                return chosen_specs, mode_name
         except Exception as exc:
-            print(f"[Probe] {mode_name} odrzucony przez kompilator QNN: {exc}", flush=True)
+            print(f"[Quant Probe] {mode_name} odrzucony przez kompilator QNN: {exc}", flush=True)
 
     raise RuntimeError("Żaden tryb kwantyzacji INT4/INT8 nie przeszedł sondy QNN HTP bez operatorów CPU!")
 
 
 def verify_generated_pte(pte_path: Path) -> None:
-    """Weryfikuje nagłówek wygenerowanego pliku .pte pod kątem SM8635 (4 MB VTCM, 0% CPU, QAIRT 2.47.0)."""
     from executorch.backends.qualcomm.serialization.qc_schema_serialize import flatbuffer_to_option
     from executorch.exir._serialize._program import deserialize_pte_binary
 
     raw = pte_path.read_bytes()
     assert raw[4:8] == b"ET12", f"Nieprawidłowy magic .pte: {raw[:8]}"
     assert b"v2.47." in raw, "Brak sygnatury QAIRT v2.47.x w binarnym kontekście QNN!"
+    check_ctx_bin_vtcm_4mb(raw)
 
     prog = deserialize_pte_binary(raw).program
     print(f"[Verify] Liczba metod w pliku {pte_path.name}: {len(prog.execution_plan)}", flush=True)
@@ -493,7 +571,12 @@ def verify_generated_pte(pte_path: Path) -> None:
         opt = flatbuffer_to_option(plan.delegates[0].compile_specs[0].value)
         htp_arch = int(opt.soc_info.htp_info.htp_arch)
         vtcm_mb = int(opt.soc_info.htp_info.vtcm_size_in_mb)
-        print(f"    htp_arch={htp_arch}, vtcm_size_in_mb={vtcm_mb}, weight_sharing={opt.backend_options.htp_options.use_weight_sharing}", flush=True)
+        soc_id = int(opt.soc_info.soc_model)
+        print(
+            f"    soc_id={soc_id}, htp_arch={htp_arch}, vtcm_size_in_mb={vtcm_mb}, "
+            f"weight_sharing={opt.backend_options.htp_options.use_weight_sharing}",
+            flush=True,
+        )
         assert htp_arch == 73, f"Oczekiwano Hexagon V73 (73), otrzymano {htp_arch}"
         assert vtcm_mb == 4, f"Oczekiwano limitu 4 MB VTCM dla SM8635, otrzymano {vtcm_mb} MB!"
 
@@ -505,52 +588,27 @@ def compile_for_config(
     buckets: List[int],
     output_path: Path,
 ) -> None:
-    from reverb_tts.model import Network
-    from executorch.backends.qualcomm.serialization.qc_schema import (
-        HtpArch,
-        HtpInfo,
-        QcomChipset,
-        SocInfo,
-        _soc_info_table,
-    )
     from executorch.backends.qualcomm.utils.check_qnn_version import get_sdk_build_id
     from executorch.backends.qualcomm.utils.utils import (
         generate_htp_compiler_spec,
-        generate_qnn_executorch_compiler_spec,
         to_edge_transform_and_lower_to_qnn,
     )
 
     print(f"[QNN] Wykryty QAIRT SDK Build ID: {get_sdk_build_id()}", flush=True)
-
-    # Nadpisujemy profil V73 twardym limitem 4 MB VTCM dla Snapdragon 8s Gen 3 (SM8635) / 7+ Gen 3 (SM7675).
-    # Na urządzeniu docelowym Android (`target/HtpDeviceCustomConfig.cpp`) sterownik odpytuje fizyczne DSP
-    # przez FastRPC i weryfikuje w binarnym kontekście (vtcmSize <= 4 MB, arch == V73).
-    _soc_info_table[QcomChipset.SM8550] = SocInfo(
-        QcomChipset.SM8550,
-        HtpInfo(HtpArch.V73, 4),
-    )
 
     backend_options = generate_htp_compiler_spec(
         use_fp16=True,
         use_multi_contexts=False,
         use_weight_sharing=True,
     )
-    compiler_specs = generate_qnn_executorch_compiler_spec(
-        soc_model=QcomChipset.SM8550,
-        backend_options=backend_options,
-        online_prepare=False,
-        shared_buffer=False,
-        use_mha2sha=True,
-    )
-
-    quant_mode = probe_best_quant_mode(compiler_specs)
+    compiler_specs, quant_mode = select_soc_and_quant_mode(backend_options)
 
     ckpt_dir = repo_dir / "model" / "safetensors" / variant
     cfg_json = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     group_size = int(cfg_json.get("quantization", {}).get("group_size", 32))
 
-    print(f"[1/4] Ładowanie wag Reverb-TTS ({variant}, group_size={group_size})...", flush=True)
-    network = Network.load(ckpt_dir)
+    print(f"[1/4] Ładowanie wag Reverb-TTS ({variant}, group_size={group_size}, mode={quant_mode})...", flush=True)
+    network = ReverbNetwork.load(ckpt_dir)
     raw_tensors = load_file(ckpt_dir / "model.safetensors") if variant == "int4" else {}
     apply_weight_quantization(network, raw_tensors, group_size=group_size, mode=quant_mode)
     del raw_tensors
@@ -629,8 +687,6 @@ def main() -> None:
     repo_dir = Path(snapshot_download(args.repo_id, allow_patterns=[f"model/safetensors/{args.variant}/*"]))
     out_path = Path(args.output)
 
-    # Próbujemy najpierw pełnej konfiguracji P=1024, T=[128, 256, 512]; w razie przekroczenia 4 MB VTCM przy dużym T=512
-    # automatycznie schodzimy do bardziej zwartego profilu P=512, T=[128, 256] (mieszczącego lektora PL 217 ramek + 256 tokenów).
     configs_to_try = [
         (args.prefix_len, args.buckets),
     ]
