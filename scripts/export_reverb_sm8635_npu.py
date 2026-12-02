@@ -480,7 +480,7 @@ def select_soc_and_quant_mode(backend_options):
             backend_options=backend_options,
             online_prepare=False,
             shared_buffer=False,
-            use_mha2sha=True,
+            use_mha2sha=False,
         )
         try:
             probe_mod = TinyProbe(ChannelInt8Linear(w_fp32)).eval()
