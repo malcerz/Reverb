@@ -79,8 +79,8 @@ jobs:
           ET_QNN_DIR=$(python -c "import sysconfig, pathlib; print(pathlib.Path(sysconfig.get_paths()['purelib']) / 'executorch' / 'backends' / 'qualcomm')")
           echo "Target site-packages qualcomm dir: ${ET_QNN_DIR}"
 
-          git clone --depth 1 --branch "@ms/separate-backends-1.4.1" \
-            https://github.com/software-mansion-labs/executorch.git /tmp/swm_et
+          mkdir -p /tmp/src && git clone --depth 1 --branch "@ms/separate-backends-1.4.1" \
+            https://github.com/software-mansion-labs/executorch.git /tmp/src/executorch
 
           # Jeśli QAIRT 2.47 definiuje SM8635 (np. 68), dodajemy go do schematu FlatBuffers i Pythona
           python - << 'PYEOF'
@@ -95,12 +95,12 @@ jobs:
                   print(f"Found SM8635 = {sm8635_id} in {h}")
                   break
           if sm8635_id is not None:
-              fbs = pathlib.Path("/tmp/swm_et/backends/qualcomm/serialization/qc_compiler_spec.fbs")
+              fbs = pathlib.Path("/tmp/src/executorch/backends/qualcomm/serialization/qc_compiler_spec.fbs")
               ftxt = fbs.read_text()
               if "SM8635" not in ftxt:
                   ftxt = ftxt.replace("SM8550 = 43,", f"SM8550 = 43,\n  SM8635 = {sm8635_id},")
                   fbs.write_text(ftxt)
-              qcs = pathlib.Path("/tmp/swm_et/backends/qualcomm/serialization/qc_schema.py")
+              qcs = pathlib.Path("/tmp/src/executorch/backends/qualcomm/serialization/qc_schema.py")
               qtxt = qcs.read_text()
               if "SM8635" not in qtxt:
                   qtxt = qtxt.replace("SM8550 = 43", f"SM8550 = 43\n    SM8635 = {sm8635_id}")
@@ -114,7 +114,7 @@ jobs:
 
           if [ ! -f /tmp/qnn_adaptor_cache/PyQnnManagerAdaptor.so_ready ]; then
             echo "Building PyQnnManagerAdaptor against QAIRT 2.47.0.260601 headers..."
-            cd /tmp/swm_et
+            cd /tmp/src/executorch
             git submodule update --init --depth 1 \
               third-party/flatbuffers \
               third-party/flatcc \
@@ -133,12 +133,12 @@ jobs:
               -DEXECUTORCH_BUILD_EXECUTOR_RUNNER=OFF \
               -DEXECUTORCH_BUILD_XNNPACK=OFF \
               -DPYTHON_EXECUTABLE="$(which python)" \
-              -S /tmp/swm_et \
-              -B /tmp/swm_et/build-x86
+              -S /tmp/src/executorch \
+              -B /tmp/src/executorch/build-x86
 
-            cmake --build /tmp/swm_et/build-x86 --target PyQnnManagerAdaptor -j"$(nproc)"
+            cmake --build /tmp/src/executorch/build-x86 --target PyQnnManagerAdaptor -j"$(nproc)"
             mkdir -p /tmp/qnn_adaptor_cache
-            cp -fv /tmp/swm_et/build-x86/backends/qualcomm/PyQnnManagerAdaptor*.so /tmp/qnn_adaptor_cache/
+            cp -fv /tmp/src/executorch/build-x86/backends/qualcomm/PyQnnManagerAdaptor*.so /tmp/qnn_adaptor_cache/
             touch /tmp/qnn_adaptor_cache/PyQnnManagerAdaptor.so_ready
             cd "$GITHUB_WORKSPACE"
           fi
@@ -146,10 +146,10 @@ jobs:
           # Kopiujemy skompilowany adaptor QAIRT 2.47.0 oraz pliki Pythona do site-packages
           cp -fv /tmp/qnn_adaptor_cache/PyQnnManagerAdaptor*.so "${ET_QNN_DIR}/python/"
           for sub in _passes builders partition quantizer serialization utils; do
-            cp -rf "/tmp/swm_et/backends/qualcomm/${sub}/"* "${ET_QNN_DIR}/${sub}/"
+            cp -rf "/tmp/src/executorch/backends/qualcomm/${sub}/"* "${ET_QNN_DIR}/${sub}/"
           done
-          cp -f "/tmp/swm_et/backends/qualcomm/qnn_preprocess.py" "${ET_QNN_DIR}/qnn_preprocess.py"
-          rm -rf /tmp/swm_et
+          cp -f "/tmp/src/executorch/backends/qualcomm/qnn_preprocess.py" "${ET_QNN_DIR}/qnn_preprocess.py"
+          rm -rf /tmp/src/executorch
 
       - name: Compile reverb_qnn_int4_sm8635.pte (Hexagon V73, 4 MB VTCM)
         run: |
