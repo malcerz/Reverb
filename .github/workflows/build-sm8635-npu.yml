@@ -116,6 +116,7 @@ jobs:
             echo "Building PyQnnManagerAdaptor against QAIRT 2.47.0.260601 headers..."
             cd /tmp/src/executorch
             git submodule update --init --depth 1 \
+              third-party/json \
               third-party/flatbuffers \
               third-party/flatcc \
               third-party/pybind11 \
