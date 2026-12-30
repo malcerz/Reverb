@@ -41,7 +41,7 @@ Gotowy, podpisany pakiet instalacyjny (`Reverb-v1.0.3.apk`, `arm64-v8a`, Android
 Na tych układach używaj trybu **Vulkan Compute**. Tryb NPU nie jest obecnie obsługiwany:
 
 - Model Reverb liczy aktywacje w FP16, a kompilator Qualcomm dla `SM8635` zgłasza `The SocModel doesn't support FP16`.
-- Plik `reverb_qnn_int4_sm8635.pte` z wydania v1.0.3 jest wadliwy: został zbudowany dla `SM8550` z 8 MB VTCM, a nie dla `SM8635`. Nie używaj go.
+- Plik `reverb_qnn_int4_sm8635.pte` usunięto z wydania v1.0.3, bo był wadliwy (zbudowany dla `SM8550` z 8 MB VTCM). APK v1.0.3 w trybie NPU na tych układach pokaże więc błąd pobierania 404.
 - Obsługa NPU wymagałaby osobnego, w pełni całkowitoliczbowego modelu (bez FP16) oraz zmian w aplikacji.
 
 ### Uwaga techniczna: MediaTek Dimensity
