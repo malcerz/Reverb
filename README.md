@@ -10,6 +10,9 @@ Aplikacja pozwala odtwarzać zdania w języku **polskim** oraz przeprowadzać lo
 
 Gotowy, podpisany pakiet instalacyjny (`Reverb-v1.0.3.apk`, `arm64-v8a`, Android 9.0+) oraz dedykowany profil NPU dla Snapdragona 8s Gen 3 (`reverb_qnn_int4_sm8635.pte`, 4 MB VTCM) są dostępne w zakładce **[Releases](https://github.com/malcerz/Reverb/releases)**.
 
+- **[Pobierz APK v1.0.3](https://github.com/malcerz/Reverb/releases/download/v1.0.3/Reverb-v1.0.3.apk)**
+- **[Pobierz model NPU dla Snapdragon 8 Gen 5 (`SM8845`)](https://github.com/malcerz/Reverb/releases/download/v1.0.3/reverb_qnn_int8_sm8845.pte)** (330 MB, wersja testowa). W aplikacji wybierz **Qualcomm QNN**, dotknij **Wczytaj .pte**, wskaż pobrany plik i zainicjalizuj akcelerator.
+
 ---
 
 ## Najważniejsze funkcje
