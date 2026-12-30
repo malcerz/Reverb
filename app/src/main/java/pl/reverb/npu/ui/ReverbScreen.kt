@@ -811,9 +811,9 @@ private fun HardwareAcceleratorCard(
                         )
                         Text(
                             text = if (hasCustomSm8635Pte) {
-                                "Użyj własnego pliku SM8635 (4 MB VTCM)"
+                                "Użyj własnego pliku .pte"
                             } else {
-                                "Brak własnego pliku SM8635 .pte"
+                                "Brak własnego pliku .pte"
                             },
                             style = MaterialTheme.typography.labelSmall
                         )

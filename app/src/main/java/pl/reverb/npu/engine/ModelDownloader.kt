@@ -32,7 +32,29 @@ class ModelDownloader(private val context: Context) {
     private val modelsDir = File(context.filesDir, "reverb_models").apply { mkdirs() }
     private val assetsCacheDir = File(context.filesDir, "reverb_assets").apply { mkdirs() }
 
+    /** Ustawiane raz po wykryciu sprzętu; wybiera model skompilowany dla konkretnego układu. */
+    @Volatile
+    var socModel: String = ""
+
+    /** Po błędzie dedykowanego modelu SM8845 przechodzimy na ogólny model V73. */
+    @Volatile
+    private var useV73Fallback = false
+
+    private val usesSm8845Model: Boolean
+        get() = socModel == SOC_SM8845 && !useV73Fallback
+
+    /** Zwraca true, jeśli jest jeszcze zapasowy model NPU do wypróbowania. */
+    fun switchToFallbackQnnModel(): Boolean {
+        if (!usesSm8845Model) return false
+        useV73Fallback = true
+        return true
+    }
+
     companion object {
+        private const val SOC_SM8845 = "SM8845"
+        private const val SM8845_FILE = "reverb_qnn_int8_sm8845.pte"
+        private const val GH_RELEASE_SM8845_QNN =
+            "https://github.com/malcerz/Reverb/releases/download/v1.0.3/$SM8845_FILE"
         private const val HF_REVERB_BASE =
             "https://huggingface.co/software-mansion/Reverb-TTS/resolve/main"
         private const val HF_CODEC_BASE =
@@ -46,14 +68,15 @@ class ModelDownloader(private val context: Context) {
             "$HF_CODEC_BASE/decoder/vulkan/fp16/codec_decoder_vulkan_fp16.pte"
         const val URL_ENCODER_VULKAN =
             "$HF_CODEC_BASE/encoder/vulkan/int8/codec_encoder_vulkan_int8.pte"
+    }
 
-        fun urlBackboneQnn(htpArch: Int, isCutDownVtcm: Boolean): String {
-            if (isCutDownVtcm) {
-                return GH_RELEASE_SM8635_QNN
-            }
-            val arch = if (htpArch in listOf(69, 73, 75, 79, 81)) htpArch else 73
-            return "$HF_REVERB_BASE/model/executorch/qnn/int4/reverb_qnn_int4_v$arch.pte"
-        }
+    private fun genericQnnArch(htpArch: Int): Int =
+        if (socModel != SOC_SM8845 && htpArch in listOf(69, 73, 75, 79, 81)) htpArch else 73
+
+    private fun urlBackboneQnn(htpArch: Int, isCutDownVtcm: Boolean): String = when {
+        isCutDownVtcm -> GH_RELEASE_SM8635_QNN
+        usesSm8845Model -> GH_RELEASE_SM8845_QNN
+        else -> "$HF_REVERB_BASE/model/executorch/qnn/int4/reverb_qnn_int4_v${genericQnnArch(htpArch)}.pte"
     }
 
     fun getBundledTokenizerFile(): File {
@@ -81,8 +104,10 @@ class ModelDownloader(private val context: Context) {
         if (isCutDownVtcm) {
             return File(modelsDir, "reverb_qnn_int4_sm8635.pte")
         }
-        val arch = if (htpArch in listOf(69, 73, 75, 79, 81)) htpArch else 73
-        return File(modelsDir, "reverb_qnn_int4_v$arch.pte")
+        if (usesSm8845Model) {
+            return File(modelsDir, SM8845_FILE)
+        }
+        return File(modelsDir, "reverb_qnn_int4_v${genericQnnArch(htpArch)}.pte")
     }
     fun getCustomSm8635BackboneFile(): File = File(modelsDir, "reverb_qnn_int4_sm8635_custom.pte")
     fun getCodecDecoderFile(): File = File(modelsDir, "codec_decoder_vulkan_fp16.pte")

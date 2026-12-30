@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Kompletny skrypt kompilacji AOT modelu Reverb-TTS dla okrojonego NPU w Snapdragonie 8s Gen 3 (SM8635).
+Kompletny skrypt kompilacji AOT modelu Reverb-TTS dla NPU Snapdragon 8s Gen 3 (SM8635) i 8 Gen 5 (SM8845).
+
+Wybór układu: `--soc SM8635` (domyślnie, V73 / 4 MB VTCM) albo `--soc SM8845` (V81 / 8 MB VTCM).
+Dla SM8845 kompilacja jest ścisła: bez zamiany na inny SoC i domyślnie z wagami INT8 per-channel
+(przeliczenie wag QAT INT4 group_size=32 na INT4 per-channel wyraźnie zwiększa błąd wag).
 
 Dlaczego oficjalny plik `reverb_qnn_int4_v73.pte` od Software Mansion nie ładuje się na
 Motorola Edge 50 Ultra / Snapdragon 8s Gen 3 (SM8635)?
@@ -426,6 +430,33 @@ class QnnStepBucketModule(torch.nn.Module):
         return confidence, prediction, held, fine, lp47.to(torch.float16)
 
 
+SOC_PROFILES = {
+    # soc: (soc_id QNN, wersja Hexagon, VTCM w MB, tryby kwantyzacji w kolejności prób; None = wszystkie)
+    "SM8635": (68, 73, 4, None),
+    "SM8845": (97, 81, 8, ["channel_int8"]),
+}
+
+
+def report_weight_error(network: torch.nn.Module) -> None:
+    """Wypisuje średni względny błąd wag po przeliczeniu na INT4 i INT8 per-channel."""
+    sums = {7.0: 0.0, 127.0: 0.0}
+    count = 0
+    for name, param in network.llm.layers.named_parameters():
+        if not name.endswith("_proj.weight"):
+            continue
+        w = param.data.float()
+        for qmax in sums:
+            scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-6) / qmax
+            rounded = torch.clamp(torch.round(w / scale), -qmax, qmax) * scale
+            sums[qmax] += float((w - rounded).norm() / w.norm())
+        count += 1
+    print(
+        f"[Quant Error] sredni wzgledny blad wag ({count} warstw): "
+        f"channel_int4={sums[7.0] / count:.4f}, channel_int8={sums[127.0] / count:.4f}",
+        flush=True,
+    )
+
+
 def check_ctx_bin_vtcm_4mb(pte_bytes: bytes) -> bool:
     """Sprawdza bezpośrednio w binarnym kontekście QNN (obok sygnatury v2.47.), czy vtcmSize == 4 MB i arch == 73 (V73)."""
     pos = pte_bytes.find(b"v2.47.")
@@ -439,7 +470,7 @@ def check_ctx_bin_vtcm_4mb(pte_bytes: bytes) -> bool:
     return has_4mb and not has_8mb
 
 
-def select_soc_and_quant_mode(backend_options):
+def select_soc_and_quant_mode(backend_options, soc: str, quant_modes: Optional[List[str]]):
     """Wybiera docelowy enum SoC (SM8635 lub SM8550 z 4 MB VTCM) oraz najlepszą kwantyzację INT4 na żywym QNN HTP."""
     from executorch.backends.qualcomm.serialization.qc_schema import (
         HtpArch,
@@ -455,11 +486,19 @@ def select_soc_and_quant_mode(backend_options):
     from executorch.exir._serialize._program import deserialize_pte_binary
 
     soc_candidates = []
-    if hasattr(QcomChipset, "SM8635"):
+    if soc != "SM8635":
+        soc_id, htp_arch, vtcm_mb, _ = SOC_PROFILES[soc]
+        chipset = QcomChipset[soc]
+        info = _soc_info_table[chipset].htp_info
+        if (int(chipset), int(info.htp_arch), int(info.vtcm_size_in_mb)) != (soc_id, htp_arch, vtcm_mb):
+            raise RuntimeError(f"Nieoczekiwany profil {soc} w ExecuTorch: {_soc_info_table[chipset]}")
+        soc_candidates.append((soc, chipset))
+    elif hasattr(QcomChipset, "SM8635"):
         _soc_info_table[QcomChipset.SM8635] = SocInfo(QcomChipset.SM8635, HtpInfo(HtpArch.V73, 4))
         soc_candidates.append(("SM8635", QcomChipset.SM8635))
-    _soc_info_table[QcomChipset.SM8550] = SocInfo(QcomChipset.SM8550, HtpInfo(HtpArch.V73, 4))
-    soc_candidates.append(("SM8550_4MB", QcomChipset.SM8550))
+    if soc == "SM8635":
+        _soc_info_table[QcomChipset.SM8550] = SocInfo(QcomChipset.SM8550, HtpInfo(HtpArch.V73, 4))
+        soc_candidates.append(("SM8550_4MB", QcomChipset.SM8550))
 
     class TinyProbe(torch.nn.Module):
         def __init__(self, lin: torch.nn.Module) -> None:
@@ -486,6 +525,10 @@ def select_soc_and_quant_mode(backend_options):
             probe_mod = TinyProbe(ChannelInt8Linear(w_fp32)).eval()
             mgr = to_edge_transform_and_lower_to_qnn(probe_mod, sample, specs)
             pte_b = mgr.to_executorch().buffer
+            if soc != "SM8635":
+                print(f"[SoC Probe] {soc_label} (id={int(soc_enum)}): skompilowano pomyślnie", flush=True)
+                chosen_specs = specs
+                break
             is_4mb = check_ctx_bin_vtcm_4mb(pte_b)
             print(f"[SoC Probe] {soc_label} (id={int(soc_enum)}): skompilowano pomyślnie, strict_4mb_ctx={is_4mb}", flush=True)
             chosen_specs = specs
@@ -495,7 +538,7 @@ def select_soc_and_quant_mode(backend_options):
             print(f"[SoC Probe] {soc_label} odrzucony: {exc}", flush=True)
 
     if chosen_specs is None:
-        raise RuntimeError("Nie udało się zainicjalizować QNN HTP dla żadnego kandydata SoC V73 (4 MB VTCM)!")
+        raise RuntimeError(f"Nie udało się zainicjalizować QNN HTP dla {soc}!")
 
     quant_candidates = [
         (
@@ -522,6 +565,10 @@ def select_soc_and_quant_mode(backend_options):
         ("channel_int8", ChannelInt8Linear(w_fp32)),
     ]
 
+    if quant_modes is not None:
+        by_name = dict(quant_candidates)
+        quant_candidates = [(name, by_name[name]) for name in quant_modes]
+
     for mode_name, lin_mod in quant_candidates:
         try:
             mod = TinyProbe(lin_mod).eval()
@@ -541,14 +588,16 @@ def select_soc_and_quant_mode(backend_options):
     raise RuntimeError("Żaden tryb kwantyzacji INT4/INT8 nie przeszedł sondy QNN HTP bez operatorów CPU!")
 
 
-def verify_generated_pte(pte_path: Path) -> None:
+def verify_generated_pte(pte_path: Path, soc: str) -> None:
     from executorch.backends.qualcomm.serialization.qc_schema_serialize import flatbuffer_to_option
     from executorch.exir._serialize._program import deserialize_pte_binary
 
     raw = pte_path.read_bytes()
     assert raw[4:8] == b"ET12", f"Nieprawidłowy magic .pte: {raw[:8]}"
     assert b"v2.47." in raw, "Brak sygnatury QAIRT v2.47.x w binarnym kontekście QNN!"
-    check_ctx_bin_vtcm_4mb(raw)
+    if soc == "SM8635":
+        check_ctx_bin_vtcm_4mb(raw)
+    exp_id, exp_arch, exp_vtcm, _ = SOC_PROFILES[soc]
 
     prog = deserialize_pte_binary(raw).program
     print(f"[Verify] Liczba metod w pliku {pte_path.name}: {len(prog.execution_plan)}", flush=True)
@@ -577,8 +626,10 @@ def verify_generated_pte(pte_path: Path) -> None:
             f"weight_sharing={opt.backend_options.htp_options.use_weight_sharing}",
             flush=True,
         )
-        assert htp_arch == 73, f"Oczekiwano Hexagon V73 (73), otrzymano {htp_arch}"
-        assert vtcm_mb == 4, f"Oczekiwano limitu 4 MB VTCM dla SM8635, otrzymano {vtcm_mb} MB!"
+        assert htp_arch == exp_arch, f"Oczekiwano Hexagon V{exp_arch}, otrzymano {htp_arch}"
+        if soc != "SM8635":
+            assert soc_id == exp_id, f"Oczekiwano soc_id={exp_id} ({soc}), otrzymano {soc_id}"
+        assert vtcm_mb == exp_vtcm, f"Oczekiwano {exp_vtcm} MB VTCM dla {soc}, otrzymano {vtcm_mb} MB!"
 
 
 def compile_for_config(
@@ -587,6 +638,8 @@ def compile_for_config(
     prefix_len: int,
     buckets: List[int],
     output_path: Path,
+    soc: str,
+    quant_modes: Optional[List[str]],
 ) -> None:
     from executorch.backends.qualcomm.utils.check_qnn_version import get_sdk_build_id
     from executorch.backends.qualcomm.utils.utils import (
@@ -601,7 +654,7 @@ def compile_for_config(
         use_multi_contexts=False,
         use_weight_sharing=True,
     )
-    compiler_specs, quant_mode = select_soc_and_quant_mode(backend_options)
+    compiler_specs, quant_mode = select_soc_and_quant_mode(backend_options, soc, quant_modes)
 
     ckpt_dir = repo_dir / "model" / "safetensors" / variant
     cfg_json = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
@@ -609,6 +662,7 @@ def compile_for_config(
 
     print(f"[1/4] Ładowanie wag Reverb-TTS ({variant}, group_size={group_size}, mode={quant_mode})...", flush=True)
     network = ReverbNetwork.load(ckpt_dir)
+    report_weight_error(network)
     raw_tensors = load_file(ckpt_dir / "model.safetensors") if variant == "int4" else {}
     apply_weight_quantization(network, raw_tensors, group_size=group_size, mode=quant_mode)
     del raw_tensors
@@ -646,7 +700,7 @@ def compile_for_config(
         )
 
     print(
-        f"[3/4] Kompilacja AOT QNN HTP V73 z limitem 4 MB VTCM (metody: {list(modules_dict.keys())})...",
+        f"[3/4] Kompilacja AOT QNN HTP dla {soc} (metody: {list(modules_dict.keys())})...",
         flush=True,
     )
     edge_mgr = to_edge_transform_and_lower_to_qnn(
@@ -661,18 +715,28 @@ def compile_for_config(
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[4/4] Zapisano {output_path} ({size_mb:.2f} MB). Weryfikacja struktury .pte...", flush=True)
-    verify_generated_pte(output_path)
-    print(f"[SUKCES] Plik {output_path} ({size_mb:.2f} MB) gotowy dla Snapdragon 8s Gen 3 (SM8635, 4 MB VTCM)!", flush=True)
+    verify_generated_pte(output_path, soc)
+    print(f"[SUKCES] Plik {output_path} ({size_mb:.2f} MB) gotowy dla {soc}!", flush=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kompilacja AOT Reverb-TTS pod NPU Snapdragon 8s Gen 3 (SM8635, 4 MB VTCM)")
+    parser = argparse.ArgumentParser(description="Kompilacja AOT Reverb-TTS pod NPU Snapdragon (SM8635, SM8845)")
+    parser.add_argument("--soc", default="SM8635", choices=sorted(SOC_PROFILES), help="Docelowy układ")
+    parser.add_argument(
+        "--quant-mode",
+        default="auto",
+        choices=["auto", "block_int4_m8", "block_int4_m7", "channel_int4", "channel_int8"],
+        help="Kwantyzacja wag; auto = domyślna dla układu",
+    )
     parser.add_argument("--repo-id", default="software-mansion/Reverb-TTS", help="Repozytorium HuggingFace")
     parser.add_argument("--variant", default="int4", choices=["int4", "fp16"], help="Wariant wag wejściowych")
     parser.add_argument("--prefix-len", type=int, default=1024, help="Statyczna długość bufora prefixu P (domyślnie 1024)")
     parser.add_argument("--buckets", type=int, nargs="+", default=[128, 256, 512], help="Buckety ramek docelowych T")
-    parser.add_argument("--output", default="reverb_qnn_int4_sm8635.pte", help="Wyjściowy plik .pte dla SM8635")
+    parser.add_argument("--output", default=None, help="Wyjściowy plik .pte")
     args = parser.parse_args()
+    if args.output is None:
+        args.output = f"reverb_qnn_{'int8' if args.soc == 'SM8845' else 'int4'}_{args.soc.lower()}.pte"
+    quant_modes = SOC_PROFILES[args.soc][3] if args.quant_mode == "auto" else [args.quant_mode]
 
     qnn_root = os.environ.get("QNN_SDK_ROOT")
     if not qnn_root or not os.path.isdir(qnn_root):
@@ -690,7 +754,7 @@ def main() -> None:
     configs_to_try = [
         (args.prefix_len, args.buckets),
     ]
-    if (args.prefix_len, sorted(args.buckets)) != (512, [128, 256]):
+    if args.soc == "SM8635" and (args.prefix_len, sorted(args.buckets)) != (512, [128, 256]):
         configs_to_try.append((512, [128, 256]))
 
     last_err: Exception | None = None
@@ -701,7 +765,7 @@ def main() -> None:
                     f"\n[Fallback] Powtarzam kompilację ze zwartym profilem P={p_len}, buckets={b_list} pod 4 MB VTCM...",
                     flush=True,
                 )
-            compile_for_config(repo_dir, args.variant, p_len, b_list, out_path)
+            compile_for_config(repo_dir, args.variant, p_len, b_list, out_path, args.soc, quant_modes)
             return
         except Exception as exc:
             last_err = exc

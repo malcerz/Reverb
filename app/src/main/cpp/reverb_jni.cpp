@@ -146,7 +146,7 @@ const std::unordered_map<std::string, QnnSocProfile>& getQnnSocTable() {
         {"SM7675", {73, 4, true,  "Snapdragon 7+ Gen 3 (Hexagon V73, 4 MB VTCM)"}},
         {"SM8650", {75, 8, false, "Snapdragon 8 Gen 3"}},
         {"SM8750", {79, 8, false, "Snapdragon 8 Elite"}},
-        {"SM8845", {81, 8, false, "Snapdragon 8s Gen 4 / 8 Elite"}},
+        {"SM8845", {81, 8, false, "Snapdragon 8 Gen 5"}},
         {"SM8850", {81, 8, false, "Snapdragon 8 Elite Gen 5"}},
     };
     return table;
@@ -602,7 +602,7 @@ Java_pl_reverb_npu_nativebridge_ReverbNative_nativeLoadPipeline(
             throw std::runtime_error(
                 "Inicjalizacja metody 'prefill' na akceleratorze (" + bbBackend +
                 ") nie powiodła się (kod ExecuTorch: " + std::to_string(static_cast<int>(prefillLoadErr)) +
-                "). Na Snapdragon 8s Gen 3 (SM8635) standardowy plik v73.pte (8 MB VTCM) przekracza okrojoną pamięć 4 MB VTCM układu NPU — użyj Vulkan Compute lub pliku skompilowanego z --soc_model SM8635."
+                "). Plik .pte może być skompilowany dla innego układu Snapdragon — użyj Vulkan Compute lub modelu zbudowanego dla tego SoC."
             );
         }
 
@@ -892,7 +892,7 @@ Java_pl_reverb_npu_nativebridge_ReverbNative_nativeSynthesizeChunk(
                 if (!stepRes.ok()) {
                     throw std::runtime_error("QNN NPU " + bucket->methodName + " nie powiódł się (kod " +
                                              std::to_string(static_cast<int>(stepRes.error())) +
-                                             "). Możliwe przepełnienie 4 MB VTCM na SM8635.");
+                                             "). Plik .pte może być skompilowany dla innego układu Snapdragon.");
                 }
                 const auto& outs = stepRes.get();
                 std::memcpy(rawConf.data(), outs[0].toTensor().const_data_ptr(), rawConf.size() * sizeof(float));

@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -94,6 +95,7 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 ReverbNative.ensureInitialized(appContext)
                 val hwJson = ReverbNative.nativeGetHardwareInfoJson()
                 val hw = HardwareInfo.fromJson(hwJson)
+                downloader.socModel = hw.socModel
 
                 val presetFile = downloader.getBundledPolishVoiceFile()
                 downloader.getBundledTokenizerFile()
@@ -190,6 +192,33 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Uruchamia [block]; jeśli model NPU nie działa na tym układzie, przełącza na zapasowy
+     * model V73 i próbuje ponownie. Błędy sieci i własne pliki .pte nie uruchamiają zamiany.
+     */
+    private suspend fun <T> withQnnFallback(state: ReverbUiState, block: suspend () -> T): T {
+        while (true) {
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                val backboneFailed = listOf("QNN NPU", "Backbone", "'prefill'", "HTTP 404").any { it in msg }
+                val canSwitch = state.selectedMode == AcceleratorMode.QNN_HEXAGON_NPU &&
+                    !state.useCustomSm8635Pte && backboneFailed && downloader.switchToFallbackQnnModel()
+                if (!canSwitch) throw e
+                _uiState.update {
+                    it.copy(
+                        loadedPipeline = null,
+                        busyMessage = "Model NPU dla tego układu nie zadziałał, próbuję wersji V73...",
+                        infoBanner = "Użyto zapasowego modelu NPU V73. Powód: $msg"
+                    )
+                }
+            }
+        }
+    }
+
     fun downloadAndInitializeAccelerator(includeEncoder: Boolean = false) {
         if (_uiState.value.isBusy) return
         val state = _uiState.value
@@ -206,44 +235,45 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             try {
-                val paths = downloader.ensureModelsDownloaded(
-                    mode = state.selectedMode,
-                    htpArch = hw.htpArch,
-                    isCutDownVtcm = hw.isCutDownVtcm,
-                    includeVoiceEncoder = includeEncoder,
-                    useCustomSm8635Pte = state.useCustomSm8635Pte
-                ) { label, done, total ->
-                    val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
-                    val mbDone = done / (1024 * 1024)
-                    val mbTotal = if (total > 0L) "${total / (1024 * 1024)} MB" else "?"
+                withQnnFallback(state) {
+                    val paths = downloader.ensureModelsDownloaded(
+                        mode = state.selectedMode,
+                        htpArch = hw.htpArch,
+                        isCutDownVtcm = hw.isCutDownVtcm,
+                        includeVoiceEncoder = includeEncoder,
+                        useCustomSm8635Pte = state.useCustomSm8635Pte
+                    ) { label, done, total ->
+                        val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        val mbDone = done / (1024 * 1024)
+                        val mbTotal = if (total > 0L) "${total / (1024 * 1024)} MB" else "?"
+                        _uiState.update {
+                            it.copy(
+                                busyMessage = "$label ($mbDone / $mbTotal)",
+                                downloadProgress = frac
+                            )
+                        }
+                    }
+
                     _uiState.update {
                         it.copy(
-                            busyMessage = "$label ($mbDone / $mbTotal)",
-                            downloadProgress = frac
+                            modelsReadyOnDisk = true,
+                            encoderReadyOnDisk = downloader.isVoiceCloningEncoderPresent(),
+                            busyMessage = "Inicjalizacja potoku ${state.selectedMode.titlePl}...",
+                            downloadProgress = null
+                        )
+                    }
+
+                    val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            busyMessage = "",
+                            loadedPipeline = loaded,
+                            infoBanner = listOfNotNull(it.infoBanner, "Akcelerator gotowy w ${loaded.loadTimeMs} ms (${loaded.backboneBackend} + ${loaded.codecBackend})").joinToString("\n")
                         )
                     }
                 }
-
-                _uiState.update {
-                    it.copy(
-                        modelsReadyOnDisk = true,
-                        encoderReadyOnDisk = downloader.isVoiceCloningEncoderPresent(),
-                        busyMessage = "Inicjalizacja potoku ${state.selectedMode.titlePl}...",
-                        downloadProgress = null
-                    )
-                }
-
-                val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        loadedPipeline = loaded,
-                        infoBanner = "Akcelerator gotowy w ${loaded.loadTimeMs} ms (${loaded.backboneBackend} + ${loaded.codecBackend})"
-                    )
-                }
             } catch (e: Throwable) {
-                // Automatic helpful fallback suggestion if QNN fails on SM8635 4MB VTCM
                 val msg = e.message ?: "Nieznany błąd inicjalizacji akceleratora."
                 _uiState.update {
                     it.copy(
@@ -299,42 +329,44 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             try {
-                // Auto-download & load if user clicked Synthesize directly
-                if (state.loadedPipeline == null || state.loadedPipeline.mode != state.selectedMode) {
-                    val paths = downloader.ensureModelsDownloaded(
-                        mode = state.selectedMode,
-                        htpArch = hw.htpArch,
-                        isCutDownVtcm = hw.isCutDownVtcm,
-                        includeVoiceEncoder = false,
-                        useCustomSm8635Pte = state.useCustomSm8635Pte
-                    ) { label, done, total ->
-                        val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                val result = withQnnFallback(state) {
+                    // Auto-download & load if user clicked Synthesize directly
+                    if (_uiState.value.loadedPipeline?.mode != state.selectedMode) {
+                        val paths = downloader.ensureModelsDownloaded(
+                            mode = state.selectedMode,
+                            htpArch = hw.htpArch,
+                            isCutDownVtcm = hw.isCutDownVtcm,
+                            includeVoiceEncoder = false,
+                            useCustomSm8635Pte = state.useCustomSm8635Pte
+                        ) { label, done, total ->
+                            val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                            _uiState.update {
+                                it.copy(
+                                    busyMessage = "$label (${done / (1024 * 1024)} MB)",
+                                    downloadProgress = frac
+                                )
+                            }
+                        }
                         _uiState.update {
                             it.copy(
-                                busyMessage = "$label (${done / (1024 * 1024)} MB)",
-                                downloadProgress = frac
+                                modelsReadyOnDisk = true,
+                                busyMessage = "Ładowanie modelu na akcelerator...",
+                                downloadProgress = null
                             )
                         }
+                        val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
+                        _uiState.update { it.copy(loadedPipeline = loaded) }
                     }
-                    _uiState.update {
-                        it.copy(
-                            modelsReadyOnDisk = true,
-                            busyMessage = "Ładowanie modelu na akcelerator...",
-                            downloadProgress = null
-                        )
-                    }
-                    val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
-                    _uiState.update { it.copy(loadedPipeline = loaded) }
-                }
 
-                val result = ttsEngine.synthesizeSpeech(
-                    rawText = state.inputText,
-                    voice = voice,
-                    language = "pl",
-                    speed = state.speed,
-                    steps = state.diffusionSteps
-                ) { chunkMsg ->
-                    _uiState.update { it.copy(busyMessage = chunkMsg) }
+                    ttsEngine.synthesizeSpeech(
+                        rawText = state.inputText,
+                        voice = voice,
+                        language = "pl",
+                        speed = state.speed,
+                        steps = state.diffusionSteps
+                    ) { chunkMsg ->
+                        _uiState.update { it.copy(busyMessage = chunkMsg) }
+                    }
                 }
 
                 _uiState.update {
@@ -486,29 +518,31 @@ class ReverbViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             try {
-                // Ensure main pipeline + Vulkan voice encoder are downloaded and initialized
-                val paths = downloader.ensureModelsDownloaded(
-                    mode = state.selectedMode,
-                    htpArch = hw.htpArch,
-                    isCutDownVtcm = hw.isCutDownVtcm,
-                    includeVoiceEncoder = true,
-                    useCustomSm8635Pte = state.useCustomSm8635Pte
-                ) { label, done, total ->
-                    val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
-                    _uiState.update {
-                        it.copy(
-                            busyMessage = "$label (${done / (1024 * 1024)} MB)",
-                            downloadProgress = frac
-                        )
+                withQnnFallback(state) {
+                    // Ensure main pipeline + Vulkan voice encoder are downloaded and initialized
+                    val paths = downloader.ensureModelsDownloaded(
+                        mode = state.selectedMode,
+                        htpArch = hw.htpArch,
+                        isCutDownVtcm = hw.isCutDownVtcm,
+                        includeVoiceEncoder = true,
+                        useCustomSm8635Pte = state.useCustomSm8635Pte
+                    ) { label, done, total ->
+                        val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        _uiState.update {
+                            it.copy(
+                                busyMessage = "$label (${done / (1024 * 1024)} MB)",
+                                downloadProgress = frac
+                            )
+                        }
                     }
-                }
 
-                if (state.loadedPipeline == null || state.loadedPipeline.mode != state.selectedMode) {
-                    _uiState.update {
-                        it.copy(busyMessage = "Inicjalizacja akceleratora...", downloadProgress = null)
+                    if (_uiState.value.loadedPipeline?.mode != state.selectedMode) {
+                        _uiState.update {
+                            it.copy(busyMessage = "Inicjalizacja akceleratora...", downloadProgress = null)
+                        }
+                        val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
+                        _uiState.update { it.copy(loadedPipeline = loaded) }
                     }
-                    val loaded = ttsEngine.initializeAcceleratorPipeline(state.selectedMode, paths)
-                    _uiState.update { it.copy(loadedPipeline = loaded) }
                 }
 
                 _uiState.update {

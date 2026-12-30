@@ -1,8 +1,19 @@
-name: Build SM8635 QNN NPU Model (4 MB VTCM)
+name: Build QNN NPU Model (SM8635 / SM8845)
 
 on:
   workflow_dispatch:
     inputs:
+      soc:
+        description: "Układ docelowy: SM8845 = 8 Gen 5, SM8635 = 8s Gen 3"
+        type: choice
+        options: [SM8845, SM8635]
+        required: true
+        default: "SM8845"
+      publish:
+        description: "Dołącz plik .pte do wydania GitHub (inaczej tylko artefakt Actions)"
+        type: boolean
+        required: false
+        default: false
       release_tag:
         description: "Tag wydania GitHub Releases, do którego dołączyć plik .pte"
         required: false
@@ -20,8 +31,11 @@ permissions:
   contents: write
 
 jobs:
-  compile-sm8635-qnn:
-    name: AOT Compile reverb_qnn_int4_sm8635.pte (QAIRT 2.47.0)
+  compile-qnn:
+    name: AOT Compile Reverb QNN (${{ inputs.soc }}, QAIRT 2.47.0)
+    env:
+      SOC: ${{ inputs.soc }}
+      PTE: ${{ inputs.soc == 'SM8845' && 'reverb_qnn_int8_sm8845.pte' || 'reverb_qnn_int4_sm8635.pte' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
@@ -56,7 +70,7 @@ jobs:
           rm -f /tmp/qairt.zip
           QNN_SDK_ROOT="/tmp/qairt_root/qairt/${QNN_VER}"
           echo "Checking SM8635 / SM8550 definitions in QAIRT headers:"
-          grep -rnE "SM8635|SM8550|7675" "${QNN_SDK_ROOT}/include/QNN/" || true
+          grep -rnE "SM8635|SM8550|SM8845|7675" "${QNN_SDK_ROOT}/include/QNN/" || true
           echo "QNN_SDK_ROOT=${QNN_SDK_ROOT}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${QNN_SDK_ROOT}/lib/x86_64-linux-clang:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
@@ -159,34 +173,36 @@ jobs:
           path: /tmp/qnn_adaptor_cache
           key: ${{ steps.qnn-adaptor-cache.outputs.cache-primary-key }}
 
-      - name: Compile reverb_qnn_int4_sm8635.pte (Hexagon V73, 4 MB VTCM)
+      - name: Compile .pte
         run: |
           PREFIX_LEN="${{ inputs.prefix_len || '1024' }}"
           BUCKETS="${{ inputs.buckets || '128 256 512' }}"
           python scripts/export_reverb_sm8635_npu.py \
+            --soc "${SOC}" \
             --prefix-len ${PREFIX_LEN} \
             --buckets ${BUCKETS} \
-            --output reverb_qnn_int4_sm8635.pte
-          ls -lh reverb_qnn_int4_sm8635.pte
-          sha256sum reverb_qnn_int4_sm8635.pte
+            --output "${PTE}"
+          ls -lh "${PTE}"
+          sha256sum "${PTE}"
 
       - name: Upload artifact to GitHub Actions
         uses: actions/upload-artifact@v4
         with:
-          name: reverb_qnn_int4_sm8635
-          path: reverb_qnn_int4_sm8635.pte
+          name: ${{ env.PTE }}
+          path: ${{ env.PTE }}
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish reverb_qnn_int4_sm8635.pte to GitHub Release
+      - name: Publish .pte to GitHub Release
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'v1.0.3' }}
         run: |
-          TAG="${{ inputs.release_tag || 'v1.0.3' }}"
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
-              --title "Reverb-TTS Android ${TAG} (Vulkan GPU + Snapdragon 8s Gen 3 SM8635 4 MB VTCM QNN NPU)" \
-              --notes "Automatycznie wygenerowany w GitHub Actions profil NPU **Qualcomm Hexagon V73 (4 MB VTCM)** dla **Snapdragon 8s Gen 3 (\`SM8635\`)** oraz **Snapdragon 7+ Gen 3 (\`SM7675\`)**, skompilowany przy użyciu QAIRT SDK \`v2.47.0.260601\`."
+              --title "Reverb-TTS Android ${TAG}" \
+              --notes "Model NPU dla ${SOC}, skompilowany w GitHub Actions (QAIRT SDK v2.47.0.260601)."
           fi
-          gh release upload "${TAG}" reverb_qnn_int4_sm8635.pte --clobber
-          echo "Uploaded reverb_qnn_int4_sm8635.pte to release ${TAG}!"
+          gh release upload "${TAG}" "${PTE}" --clobber
+          echo "Uploaded ${PTE} to release ${TAG}!"
